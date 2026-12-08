@@ -61,6 +61,11 @@ const env = {
     attendanceReminderWebhookUrl:
       optional('N8N_ATTENDANCE_REMINDER_WEBHOOK_URL', '') ||
       optional('N8N_EMAIL_WEBHOOK_URL', ''),
+    // Who is told when an employee has a birthday. Comma-separated.
+    birthdayNotifyEmails: optional(
+      'BIRTHDAY_NOTIFY_EMAILS',
+      'hitesh@aidapt.co,komal@aidapt.co,m.ateeb@aidapt.co'
+    ),
   },
 
   appBaseUrl: optional('APP_BASE_URL', 'http://localhost:4000'),

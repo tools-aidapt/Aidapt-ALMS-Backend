@@ -5,11 +5,13 @@ const RegularizationLog = require('../models/RegularizationLog');
 const AttendancePunch = require('../models/AttendancePunch');
 const Employee = require('../models/Employee');
 const Shift = require('../models/Shift');
+const LeaveRequest = require('../models/LeaveRequest');
 const attendanceService = require('./attendanceService');
 const strikeService = require('./strikeService');
 const emailService = require('./emailService');
 const { nowUtcIso } = require('../utils/dateUtils');
 const { shiftLengthHours, computeWorked, computeLateness, shiftWithResolvedGrace } = require('../utils/attendanceCalc');
+const { workingHalfShift } = require('../utils/halfDayLeave');
 const { badRequest, conflict, notFound, forbidden } = require('../middleware/errorHandler');
 
 function serialize(rec) {
@@ -165,7 +167,9 @@ async function applyApproval(request, approverId) {
   // Employee's shift drives lateness + shift length for overtime.
   const employee = await Employee.get(employeeId);
   const shiftId = employee && (employee.fields.AssignedShift || [])[0];
-  const shift = shiftId ? await Shift.get(shiftId) : null;
+  const fullShift = shiftId ? await Shift.get(shiftId) : null;
+  // On a half day leave date only the other half of the shift is worked.
+  const shift = workingHalfShift(fullShift, await LeaveRequest.halfDaySessionOn(employeeId, date));
 
   const lateness = finalCheckIn
     ? computeLateness(shiftWithResolvedGrace(shift, employee), finalCheckIn)

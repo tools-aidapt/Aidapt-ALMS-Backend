@@ -28,6 +28,14 @@ router.post(
   ctrl.attendanceReminders
 );
 
+// Birthday notices for Hitesh, Komal and Ateeb. 08:00 Asia/Karachi.
+router.post(
+  '/birthday-notices',
+  requireJobSecret,
+  validate(ctrl.schemas.birthdayNotices),
+  ctrl.birthdayNotices
+);
+
 router.post('/sync-finance', requireJobSecret, ctrl.syncFinance);
 
 module.exports = router;

@@ -6,6 +6,7 @@ const remoteWorkService = require('../services/remoteWorkService');
 const { ROLES } = require('../middleware/auth');
 const { resolveEmployeeRecordScope } = require('../utils/employeeRecordScope');
 const { forbidden } = require('../middleware/errorHandler');
+const { wantsHtml, sendDecisionPage, outcomeFromStatus } = require('../utils/decisionPage');
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -89,6 +90,10 @@ const reject = asyncHandler(async (req, res) => {
 const decide = asyncHandler(async (req, res) => {
   const { token, action } = req.query;
   const request = await remoteWorkService.decideByToken(req.params.id, token, action);
+  if (wantsHtml(req)) {
+    sendDecisionPage(res, 200, outcomeFromStatus(request.status));
+    return;
+  }
   res.json({ data: request });
 });
 

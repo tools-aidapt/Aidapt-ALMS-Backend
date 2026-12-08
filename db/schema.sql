@@ -125,7 +125,11 @@ create table if not exists leave_requests (
   leave_type     text not null check (leave_type in ('Annual','Sick','Casual')),
   from_date      date not null,
   to_date        date not null,
-  days           integer not null,
+  days           numeric not null,
+  -- Set only for a half day leave on a single date.
+  half_day_session text
+                   check (half_day_session is null
+                          or (half_day_session in ('First Half','Second Half') and from_date = to_date)),
   reason         text,
   status         text not null default 'Pending'
                    check (status in (
@@ -140,7 +144,10 @@ create table if not exists leave_requests (
   decided_at     timestamptz,
   decided_by     uuid references employees (id) on delete set null,
   decision_token text,
-  evidence_url   text
+  evidence_url   text,
+  -- Days are already off the balance until approval confirms them or a
+  -- rejection, cancellation, or closed prescription puts them back.
+  balance_held   boolean not null default false
 );
 create index if not exists leave_employee_idx on leave_requests (employee_id);
 create index if not exists leave_token_idx on leave_requests (decision_token);
@@ -323,6 +330,13 @@ create unique index if not exists attn_log_report_uniq
   where kind in ('report_daily', 'report_weekly', 'report_monthly');
 create index if not exists attn_log_kind_date_idx
   on attendance_notification_log (kind, for_date);
+
+-- One birthday notice per calendar day. See db/birthday_notification_log.sql.
+create table if not exists birthday_notification_log (
+  for_date     date primary key,
+  employee_ids uuid[] not null,
+  created_at   timestamptz not null default now()
+);
 
 -- ---------------------------------------------------------------------------
 -- Employee uploads (photos + CNIC scans; binary stored privately)

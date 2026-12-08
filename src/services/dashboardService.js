@@ -8,6 +8,7 @@ const { todayPktDateStr, pktHm, formatHoursMinutes } = require('../utils/dateUti
 const { notFound } = require('../middleware/errorHandler');
 const { ROLES } = require('../middleware/auth');
 const { isLeadershipMember } = require('../utils/leadershipAccess');
+const { listBirthdaysOn } = require('./birthdayService');
 
 /** Shape today's punch for the dashboard (or null if not checked in). */
 function mapTodayPunch(punch) {
@@ -84,7 +85,7 @@ async function getDashboard(userId) {
   const companyWide = role === ROLES.HR_ADMIN || leadership;
   const isManagerRole = role === ROLES.MANAGER || role === ROLES.HR_ADMIN || leadership;
 
-  const [manager, balance, todayPunch, reports, monthlyStrike] = await Promise.all([
+  const [manager, balance, todayPunch, reports, monthlyStrike, birthdaysToday] = await Promise.all([
     managerId ? Employee.get(managerId) : Promise.resolve(null),
     LeaveBalance.findForEmployee(userId),
     AttendancePunch.findForEmployeeOnDate(userId, today),
@@ -96,6 +97,7 @@ async function getDashboard(userId) {
         ? Employee.findDirectReports(userId)
         : Promise.resolve([]),
     strikeService.recomputeForEmployeeMonth(userId, yearMonth),
+    listBirthdaysOn(today),
   ]);
 
   // Batch-load reportee punches so status is one query, not one-per-report.
@@ -129,6 +131,7 @@ async function getDashboard(userId) {
       photoUrl: r.fields.PhotoUrl || null,
       status: reporteeStatus(punchByEmployee.get(r.id) || null),
     })),
+    birthdaysToday,
   };
 }
 

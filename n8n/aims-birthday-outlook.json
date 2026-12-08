@@ -1,0 +1,177 @@
+{
+  "name": "AIMS — Birthday notice → Outlook",
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Karachi"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "a1b2c3d4-e5f6-4789-a012-b3c4d5e6f708",
+      "name": "Cron Birthday 08:00 PKT",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {},
+      "id": "b2c3d4e5-f6a7-4890-b123-c4d5e6f70819",
+      "name": "Manual birthday check",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 220]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "bf1",
+              "name": "force",
+              "value": true,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c3d4e5f6-a7b8-4901-c234-d5e6f708192a",
+      "name": "Birthday force resend",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [260, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://aidapt-alms-backend-3was.onrender.com/api/jobs/birthday-notices",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Job-Secret",
+              "value": "PASTE_THE_SAME_VALUE_AS_ATTENDANCE_REPORT"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ force: $json.force === true }) }}",
+        "options": {
+          "response": {
+            "response": {}
+          },
+          "timeout": 120000
+        }
+      },
+      "id": "d4e5f6a7-b8c9-4012-d345-e6f708192a3b",
+      "name": "Call AIMS birthday-notices",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const body = items[0].json;\nconst data = body.data && typeof body.data === 'object' ? body.data : body;\nconst emails = Array.isArray(data.emails) ? data.emails : [];\nreturn emails\n  .filter((e) => e && e.to && e.html)\n  .map((e) => ({\n    json: {\n      to: String(e.to).trim(),\n      subject: e.subject || 'Birthday today',\n      html: e.html,\n    },\n  }));\n"
+      },
+      "id": "e5f6a7b8-c9d0-4123-e456-f708192a3b4c",
+      "name": "Format birthday emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [780, 80]
+    },
+    {
+      "parameters": {
+        "toRecipients": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "bodyContent": "={{ $json.html }}",
+        "additionalFields": {
+          "bodyContentType": "html"
+        }
+      },
+      "id": "f6a7b8c9-d0e1-4234-f567-08192a3b4c5d",
+      "name": "Send birthday via Outlook",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [1040, 80],
+      "webhookId": "a7b8c9d0-e1f2-4345-a678-192a3b4c5d6e",
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "m9WTLZOWpRKaVwEa",
+          "name": "Sofi"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Cron Birthday 08:00 PKT": {
+      "main": [
+        [
+          {
+            "node": "Call AIMS birthday-notices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual birthday check": {
+      "main": [
+        [
+          {
+            "node": "Birthday force resend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Birthday force resend": {
+      "main": [
+        [
+          {
+            "node": "Call AIMS birthday-notices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call AIMS birthday-notices": {
+      "main": [
+        [
+          {
+            "node": "Format birthday emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format birthday emails": {
+      "main": [
+        [
+          {
+            "node": "Send birthday via Outlook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

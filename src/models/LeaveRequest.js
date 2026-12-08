@@ -1,6 +1,7 @@
 'use strict';
 
 const { makeModel } = require('./_base');
+const { COVERING_LEAVE_STATUS_SQL } = require('../utils/sickLeaveEvidence');
 
 const LeaveRequest = makeModel({
   table: 'leave_requests',
@@ -10,6 +11,7 @@ const LeaveRequest = makeModel({
     FromDate: { col: 'from_date' },
     ToDate: { col: 'to_date' },
     Days: { col: 'days' },
+    HalfDaySession: { col: 'half_day_session' },
     Reason: { col: 'reason' },
     Status: { col: 'status' },
     Manager: { col: 'manager_id', link: true },
@@ -21,6 +23,8 @@ const LeaveRequest = makeModel({
     DecidedBy: { col: 'decided_by', link: true },
     DecisionToken: { col: 'decision_token' },
     EvidenceUrl: { col: 'evidence_url' },
+    // Days are already off the balance, waiting to be confirmed or returned.
+    BalanceHeld: { col: 'balance_held' },
   },
 });
 
@@ -28,6 +32,28 @@ const LeaveRequest = makeModel({
 LeaveRequest.findByDecisionToken = async function findByDecisionToken(token) {
   const rows = await this.selectWhere('decision_token = $1', [token], 'LIMIT 1');
   return rows[0] || null;
+};
+
+/**
+ * Map of date -> 'First Half' | 'Second Half' for half day leave that covers
+ * attendance (approved, or sick leave still in the prescription flow).
+ */
+LeaveRequest.halfDaySessionsFor = async function halfDaySessionsFor(employeeId, fromDate, toDate) {
+  const rows = await this.selectWhere(
+    `employee_id = $1 AND half_day_session IS NOT NULL
+       AND ${COVERING_LEAVE_STATUS_SQL}
+       AND from_date <= $3 AND to_date >= $2`,
+    [employeeId, fromDate, toDate]
+  );
+  const map = new Map();
+  for (const r of rows) map.set(String(r.fields.FromDate).slice(0, 10), r.fields.HalfDaySession);
+  return map;
+};
+
+/** Half day session on one date, or null when there is none. */
+LeaveRequest.halfDaySessionOn = async function halfDaySessionOn(employeeId, dateStr) {
+  const map = await this.halfDaySessionsFor(employeeId, dateStr, dateStr);
+  return map.get(dateStr) || null;
 };
 
 /** Filtered list for the leave list and approver-queue endpoints. */

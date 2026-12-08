@@ -4,11 +4,13 @@ const AttendancePunch = require('../models/AttendancePunch');
 const Employee = require('../models/Employee');
 const Shift = require('../models/Shift');
 const EmployeeMonthlyStrike = require('../models/EmployeeMonthlyStrike');
+const LeaveRequest = require('../models/LeaveRequest');
 const {
   computeLateness,
   shiftWithResolvedGrace,
   buildStrikeItems,
 } = require('../utils/attendanceCalc');
+const { workingHalfShift } = require('../utils/halfDayLeave');
 const { pktTimeLabel } = require('../utils/dateUtils');
 
 /** YYYY-MM from a date string (YYYY-MM-DD or ISO). */
@@ -37,9 +39,10 @@ async function recomputeForEmployeeMonth(employeeId, yearMonthOrDate) {
   const from = `${yearMonth}-01`;
   const to = endOfMonth(from);
 
-  const [punches, employee] = await Promise.all([
+  const [punches, employee, halfDayLeave] = await Promise.all([
     AttendancePunch.query({ employeeId, from, to }),
     Employee.get(employeeId),
+    LeaveRequest.halfDaySessionsFor(employeeId, from, to),
   ]);
   const shiftId = employee && (employee.fields.AssignedShift || [])[0];
   const shift = shiftId ? await Shift.get(shiftId) : null;
@@ -57,7 +60,8 @@ async function recomputeForEmployeeMonth(employeeId, yearMonthOrDate) {
     // Prefer live evaluation from check-in + shift so immediate strikes stay
     // accurate even when IsLate was edited independently.
     if (checkIn && shift) {
-      const lateness = computeLateness(shiftWithResolvedGrace(shift, employee), checkIn);
+      const workShift = workingHalfShift(shift, halfDayLeave.get(date));
+      const lateness = computeLateness(shiftWithResolvedGrace(workShift, employee), checkIn);
       return {
         date,
         isLate: lateness.isLate,

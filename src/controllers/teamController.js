@@ -115,7 +115,7 @@ async function enrichMembers(members, { includeLiveDetail = true } = {}) {
     LeaveBalance.selectWhere('employee_id = ANY($1::uuid[])', [ids]),
     AttendancePunch.forEmployeesOnDate(ids, today),
     db.query(
-      `SELECT employee_id, leave_type
+      `SELECT employee_id, leave_type, half_day_session
        FROM leave_requests
        WHERE employee_id = ANY($1::uuid[])
          AND status IN ('Approved', 'Awaiting Prescription', 'Prescription Submitted')
@@ -135,8 +135,14 @@ async function enrichMembers(members, { includeLiveDetail = true } = {}) {
     const eid = (p.fields.Employee || [])[0];
     if (eid) punchByEmp.set(eid, p);
   }
+  // A half day leave is not "on leave" for the day: the other half is worked.
   const leaveByEmp = new Map();
+  const halfDayByEmp = new Map();
   for (const row of onLeaveResult.rows) {
+    if (row.half_day_session) {
+      halfDayByEmp.set(row.employee_id, row.half_day_session);
+      continue;
+    }
     leaveByEmp.set(row.employee_id, row.leave_type || null);
   }
 
@@ -145,6 +151,7 @@ async function enrichMembers(members, { includeLiveDetail = true } = {}) {
     const punch = punchByEmp.get(m.id) || null;
     const leaveType = leaveByEmp.get(m.id) || null;
     const onLeave = Boolean(leaveType || (punch && punch.fields.Status === 'On Leave'));
+    const halfDaySession = onLeave ? null : halfDayByEmp.get(m.id) || null;
     return {
       ...baseMember(m),
       balances: {
@@ -154,6 +161,7 @@ async function enrichMembers(members, { includeLiveDetail = true } = {}) {
       },
       onLeave,
       leaveType: onLeave ? leaveType : null,
+      halfDaySession,
       todayPunch: mapTodayPunch(punch),
     };
   });

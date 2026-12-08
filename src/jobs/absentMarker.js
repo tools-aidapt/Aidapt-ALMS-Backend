@@ -4,10 +4,12 @@ const cron = require('node-cron');
 const Employee = require('../models/Employee');
 const Shift = require('../models/Shift');
 const AttendancePunch = require('../models/AttendancePunch');
+const LeaveRequest = require('../models/LeaveRequest');
 const holidayService = require('../services/holidayService');
 const leaveService = require('../services/leaveService');
 const { todayPktDateStr, dowForDateStr, nowUtcIso } = require('../utils/dateUtils');
 const { shiftLengthHours, computeWorked } = require('../utils/attendanceCalc');
+const { workingHalfShift } = require('../utils/halfDayLeave');
 
 const DEFAULT_WORKING_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
@@ -53,10 +55,11 @@ async function markAbsentees(dateStr = todayPktDateStr()) {
     // 1. Auto check-out: checked in but never checked out.
     if (isToday && existing && existing.fields.CheckInTime && !existing.fields.CheckOutTime) {
       const now = nowUtcIso();
+      const halfDaySession = await LeaveRequest.halfDaySessionOn(emp.id, dateStr);
       const { workedMinutes, workedHours, overtimeHours } = computeWorked(
         existing.fields.CheckInTime,
         now,
-        shiftLengthHours(shift)
+        shiftLengthHours(workingHalfShift(shift, halfDaySession))
       );
       await AttendancePunch.update(existing.id, {
         CheckOutTime: now,

@@ -113,29 +113,35 @@ function sendLeaveApprovalRequest({
     : evidenceUrl
       ? "A doctor's prescription was attached with this request."
       : '';
+  const subjectType = request.fields.HalfDaySession ? `half day ${leaveType}` : leaveType;
   const subject = isFinal
-    ? `Final approval needed: ${employeeName}'s ${leaveType} leave`
-    : `Leave request from ${employeeName} (${leaveType})`;
+    ? `Final approval needed: ${employeeName}'s ${subjectType} leave`
+    : `Leave request from ${employeeName} (${subjectType})`;
   const nextApprover = finalApproverName || 'the final approver';
   const intro = isFinal
     ? prescriptionLater
       ? evidenceUrl
         ? `${escapeHtml(employeeName)}'s <strong>Sick</strong> leave was approved${
             managerName ? ` by ${escapeHtml(managerName)}` : ' by their manager'
-          }. A doctor's prescription is already attached. Approving lets them be off. Their balance is not deducted until their manager accepts that file.`
+          }. A doctor's prescription is already attached. Approving lets them be off. The days already came off their balance when they applied, and go back only if the prescription is not accepted.`
         : `${escapeHtml(employeeName)}'s <strong>Sick</strong> leave was approved${
             managerName ? ` by ${escapeHtml(managerName)}` : ' by their manager'
-          }. Approving lets them be off. Their balance is not deducted until they return with a doctor's prescription and their manager accepts it.`
+          }. Approving lets them be off. The days already came off their balance when they applied, and go back only if the prescription is not accepted.`
       : `${escapeHtml(employeeName)}'s <strong>${leaveType}</strong> leave was approved${
           managerName ? ` by ${escapeHtml(managerName)}` : ' by their manager'
-        } and now needs your final approval.`
-    : `${escapeHtml(employeeName)} has requested <strong>${leaveType}</strong> leave. If you approve, it goes to ${escapeHtml(nextApprover)} for final approval.`;
+        } and now needs your final approval. Approving confirms the deduction. Rejecting puts the days back.`
+    : `${escapeHtml(employeeName)} has requested <strong>${leaveType}</strong> leave. The days are already off their balance. If you approve, it goes to ${escapeHtml(nextApprover)} for final approval. If you reject, the days go back.`;
   const html = `
     <p>${intro}</p>
     <ul>
       <li>From: ${request.fields.FromDate}</li>
       <li>To: ${request.fields.ToDate}</li>
       <li>Days: ${request.fields.Days}</li>
+      ${
+        request.fields.HalfDaySession
+          ? `<li>Half day: ${escapeHtml(request.fields.HalfDaySession)}</li>`
+          : ''
+      }
       <li>Reason: ${escapeHtml(request.fields.Reason || '—')}</li>
       ${
         evidenceUrl
@@ -175,6 +181,7 @@ function sendLeaveApprovalRequest({
       fromDate: request.fields.FromDate,
       toDate: request.fields.ToDate,
       days: request.fields.Days,
+      halfDaySession: request.fields.HalfDaySession || null,
       reason: request.fields.Reason || '',
       evidenceUrl: evidenceUrl || null,
       prescriptionLater: Boolean(prescriptionLater),
@@ -351,7 +358,11 @@ function sendLeaveDecisionNotice({
   const html = `
     <p>Hi ${escapeHtml(employeeName)},</p>
     <p>Your ${request.fields.LeaveType} leave (${request.fields.FromDate} → ${request.fields.ToDate},
-       ${request.fields.Days} day(s)) has been <strong>${escapeHtml(how)}</strong>.</p>
+       ${
+         request.fields.HalfDaySession
+           ? `half day, ${escapeHtml(request.fields.HalfDaySession)}`
+           : `${request.fields.Days} day(s)`
+       }) has been <strong>${escapeHtml(how)}</strong>.</p>
     ${note ? `<p>${escapeHtml(note)}</p>` : ''}
   `;
 
@@ -371,6 +382,7 @@ function sendLeaveDecisionNotice({
       fromDate: request.fields.FromDate,
       toDate: request.fields.ToDate,
       days: request.fields.Days,
+      halfDaySession: request.fields.HalfDaySession || null,
       decision,
       stage: stage || null,
       note: note || '',
@@ -402,7 +414,7 @@ function sendLeaveEvidenceReview({
         ? `<a href="${escapeHtml(evidenceUrl)}">View the prescription</a>`
         : 'The prescription is attached to the request.'
     }</p>
-    <p>Accepting deducts the sick days from their balance.</p>
+    <p>Accepting confirms the deduction. Rejecting the file after the return day puts the days back, and those dates count as absent.</p>
     <p>
       <a href="${acceptUrl}">Accept prescription</a> &nbsp;|&nbsp;
       <a href="${rejectUrl}">Reject</a>
@@ -818,6 +830,23 @@ function sendAttendanceReport({
   });
 }
 
+/**
+ * Morning notice that someone on the team has a birthday today.
+ * Recipients are the leadership list (Hitesh, Komal, Ateeb). n8n fans the
+ * payload out to one Outlook message each.
+ * @param {{to, subject, html, text, data}} args
+ */
+function sendBirthdayNotice({ to, subject, html, text, data }) {
+  return dispatch('birthday.today', {
+    emailReason: 'birthday',
+    to,
+    subject,
+    html,
+    text: text || stripHtml(html),
+    data,
+  });
+}
+
 function stripHtml(html = '') {
   return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -841,5 +870,6 @@ module.exports = {
   sendPasswordResetOtp,
   sendAttendanceReminder,
   sendAttendanceReport,
+  sendBirthdayNotice,
   n8nConfigured: configured,
 };

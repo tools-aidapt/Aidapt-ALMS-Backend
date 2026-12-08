@@ -5,6 +5,7 @@ const Employee = require('../models/Employee');
 const Shift = require('../models/Shift');
 const OfficeConfig = require('../models/OfficeConfig');
 const Holiday = require('../models/Holiday');
+const LeaveRequest = require('../models/LeaveRequest');
 const env = require('../config/env');
 const { query } = require('../config/db');
 const { haversineDistanceMeters } = require('../utils/geo');
@@ -28,6 +29,7 @@ const {
   halfDayDatesFromStrikeItems,
   statusForCheckIn,
 } = require('../utils/attendanceCalc');
+const { workingHalfShift } = require('../utils/halfDayLeave');
 const strikeService = require('./strikeService');
 const remoteWorkService = require('./remoteWorkService');
 const { conflict, notFound } = require('../middleware/errorHandler');
@@ -122,7 +124,9 @@ async function checkIn(employeeId, { lat, lng, accuracy }) {
     );
   }
 
-  const lateness = computeLateness(shiftWithResolvedGrace(shift, employee), now);
+  // On a first half leave, lateness is measured from the shift midpoint.
+  const workShift = workingHalfShift(shift, await LeaveRequest.halfDaySessionOn(employeeId, dateStr));
+  const lateness = computeLateness(shiftWithResolvedGrace(workShift, employee), now);
 
   const fields = {
     Employee: [employeeId],
@@ -164,11 +168,13 @@ async function checkOut(employeeId) {
 
   const { shift } = await loadEmployeeShift(employeeId);
   const now = nowUtcIso();
+  // Half day leave: overtime starts after the half that is worked.
+  const workShift = workingHalfShift(shift, await LeaveRequest.halfDaySessionOn(employeeId, dateStr));
 
   const { workedMinutes, workedHours, overtimeHours } = computeWorked(
     punch.fields.CheckInTime,
     now,
-    shiftLengthHours(shift)
+    shiftLengthHours(workShift)
   );
 
   const rec = await AttendancePunch.update(punch.id, {
@@ -219,19 +225,22 @@ const DEFAULT_WORKING_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
 /**
  * Day-type for the calendar cell (NOT location/lateness — those are separate
- * dimensions). Priority: Holiday > Weekend > On Leave > (Half Day > Present) >
- * Future > Absent.
- * @returns {'Present'|'Half Day'|'On Leave'|'Absent'|'Holiday'|'Weekend'|'Future'}
+ * dimensions). Priority: Holiday > Weekend > On Leave > (Half Day Leave >
+ * Half Day > Present) > Future > Absent. A half day leave date still needs the
+ * other half worked, so no check-in there is Absent.
+ * @returns {'Present'|'Half Day'|'Half Day Leave'|'On Leave'|'Absent'|'Holiday'|'Weekend'|'Future'}
  */
 function cellStatus(dateStr, punch, ctx) {
   if (ctx.holidaySet.has(dateStr)) return 'Holiday';
   if (!ctx.workingDays.has(dowForDateStr(dateStr))) return 'Weekend';
   if (ctx.leaveSet.has(dateStr)) return 'On Leave';
+  const halfDayLeave = ctx.halfDayLeave && ctx.halfDayLeave.has(dateStr);
 
   if (punch) {
     const f = punch.fields;
     if (f.Status === 'On Leave') return 'On Leave';
     if (f.Status === 'Absent') return 'Absent';
+    if (halfDayLeave) return 'Half Day Leave';
     if (
       f.CheckOutTime &&
       ctx.shiftLength &&
@@ -248,7 +257,7 @@ function cellStatus(dateStr, punch, ctx) {
     return 'Present'; // attended — location & lateness carried separately
   }
 
-  if (dateStr > ctx.today) return 'Future';
+  if (dateStr > ctx.today) return halfDayLeave ? 'Half Day Leave' : 'Future';
   return 'Absent'; // past/today working day with no punch
 }
 
@@ -263,10 +272,10 @@ function locationOf(punch) {
 
 /** Human display label combining day-type + location + lateness. */
 function cellLabel(status, location, isLate) {
-  if (status === 'Present' || status === 'Half Day') {
+  if (status === 'Present' || status === 'Half Day' || status === 'Half Day Leave') {
     const base =
-      status === 'Half Day'
-        ? 'Half Day'
+      status === 'Half Day' || status === 'Half Day Leave'
+        ? status
         : location === 'Office'
           ? 'In Office'
           : location === 'Remote'
@@ -290,6 +299,7 @@ function dayEntry(dateStr, punch, ctx) {
     location, // "Office" | "Remote" | null  (independent of status)
     isLate, // time dimension, independent of location
     lateByMinutes: f ? f.LateByMinutes ?? 0 : 0,
+    halfDaySession: (ctx.halfDayLeave && ctx.halfDayLeave.get(dateStr)) || null,
     label: cellLabel(status, location, isLate), // e.g. "In Office (Late)"
     mode: f ? f.Mode || null : null,
     // null unless the geofence was remote. false means the day counts as Absent.
@@ -321,7 +331,7 @@ async function overview({ employeeId, from, to } = {}) {
     Employee.get(employeeId),
     Holiday.dateSet(fromDate, toDate),
     query(
-      `SELECT from_date, to_date FROM leave_requests
+      `SELECT from_date, to_date, half_day_session FROM leave_requests
        WHERE employee_id = $1
          AND status IN ('Approved', 'Awaiting Prescription', 'Prescription Submitted')
          AND from_date <= $3 AND to_date >= $2`,
@@ -337,9 +347,15 @@ async function overview({ employeeId, from, to } = {}) {
       ? shift.fields.WorkingDays
       : DEFAULT_WORKING_DAYS;
 
-  // Expand approved leave ranges to a set of covered dates.
+  // Expand approved leave ranges to a set of covered dates. A half day leave
+  // is kept apart, since the employee still works the other half.
   const leaveSet = new Set();
+  const halfDayLeave = new Map();
   for (const lr of leaveResult.rows) {
+    if (lr.half_day_session) {
+      halfDayLeave.set(String(lr.from_date).slice(0, 10), lr.half_day_session);
+      continue;
+    }
     for (const d of dateRangeInclusive(
       String(lr.from_date).slice(0, 10),
       String(lr.to_date).slice(0, 10)
@@ -359,7 +375,8 @@ async function overview({ employeeId, from, to } = {}) {
   const dayInfos = rows.filter((r) => r.fields.Status !== 'Absent').map((r) => {
     const date = String(r.fields.Date).slice(0, 10);
     if (r.fields.CheckInTime && shift) {
-      const lateness = computeLateness(shiftWithResolvedGrace(shift, employee), r.fields.CheckInTime);
+      const workShift = workingHalfShift(shift, halfDayLeave.get(date));
+      const lateness = computeLateness(shiftWithResolvedGrace(workShift, employee), r.fields.CheckInTime);
       return {
         date,
         isLate: lateness.isLate,
@@ -381,6 +398,7 @@ async function overview({ employeeId, from, to } = {}) {
     workingDays: new Set(workingDaysList),
     holidaySet,
     leaveSet,
+    halfDayLeave,
     shiftLength: shiftLengthHours(shift),
     strikeHalfDaySet,
   };
@@ -466,4 +484,5 @@ module.exports = {
   evaluateGeofence,
   computeLateness,
   shiftLengthHours,
+  cellStatus,
 };

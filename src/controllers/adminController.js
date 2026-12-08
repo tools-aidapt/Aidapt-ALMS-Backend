@@ -6,9 +6,11 @@ const AttendancePunch = require('../models/AttendancePunch');
 const RegularizationLog = require('../models/RegularizationLog');
 const Employee = require('../models/Employee');
 const Shift = require('../models/Shift');
+const LeaveRequest = require('../models/LeaveRequest');
 const attendanceService = require('../services/attendanceService');
 const strikeService = require('../services/strikeService');
 const { shiftLengthHours, computeWorked, computeLateness, shiftWithResolvedGrace } = require('../utils/attendanceCalc');
+const { workingHalfShift } = require('../utils/halfDayLeave');
 const { badRequest, notFound } = require('../middleware/errorHandler');
 
 /**
@@ -92,7 +94,12 @@ const regularizePunch = asyncHandler(async (req, res) => {
   if (employeeId) {
     employee = await Employee.get(employeeId);
     const shiftId = employee && (employee.fields.AssignedShift || [])[0];
-    shift = shiftId ? await Shift.get(shiftId) : null;
+    const punchDate = String(punch.fields.Date).slice(0, 10);
+    // On a half day leave date only the other half of the shift is worked.
+    shift = workingHalfShift(
+      shiftId ? await Shift.get(shiftId) : null,
+      await LeaveRequest.halfDaySessionOn(employeeId, punchDate)
+    );
     shiftLen = shiftLengthHours(shift);
   }
 

@@ -5,6 +5,7 @@ const { asyncHandler } = require('../utils/asyncHandler');
 const absentMarker = require('../jobs/absentMarker');
 const attendanceReports = require('../jobs/attendanceReports');
 const attendanceReminders = require('../jobs/attendanceReminders');
+const birthdayNotifier = require('../jobs/birthdayNotifier');
 const financeService = require('../services/financeService');
 
 const schemas = {
@@ -21,6 +22,13 @@ const schemas = {
     teamIds: z.array(z.string().uuid()).min(1).optional(),
   }),
   attendanceReminders: z.any().optional().transform(() => ({})),
+  birthdayNotices: z
+    .object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD').optional(),
+      force: z.boolean().optional(),
+    })
+    .optional()
+    .default({}),
 };
 
 const markAbsent = asyncHandler(async (req, res) => {
@@ -52,6 +60,12 @@ const attendanceRemindersRun = asyncHandler(async (req, res) => {
   res.json({ data: result });
 });
 
+const birthdayNotices = asyncHandler(async (req, res) => {
+  const { date, force } = req.body || {};
+  const result = await birthdayNotifier.runBirthdayNotices(date, { force: Boolean(force) });
+  res.json({ data: result });
+});
+
 const syncFinance = asyncHandler(async (req, res) => {
   res.json({ data: await financeService.sync() });
 });
@@ -60,6 +74,7 @@ module.exports = {
   markAbsent,
   attendanceReport,
   attendanceReminders: attendanceRemindersRun,
+  birthdayNotices,
   syncFinance,
   schemas,
 };

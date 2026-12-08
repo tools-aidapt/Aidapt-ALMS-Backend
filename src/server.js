@@ -5,6 +5,7 @@ const env = require('./config/env');
 const absentMarker = require('./jobs/absentMarker');
 const attendanceReminders = require('./jobs/attendanceReminders');
 const attendanceReports = require('./jobs/attendanceReports');
+const leaveService = require('./services/leaveService');
 
 const server = app.listen(env.port, () => {
   // eslint-disable-next-line no-console
@@ -26,6 +27,24 @@ server.on('error', (err) => {
   process.exit(1);
 });
 
+// Requests submitted before the apply-time deduction still need their days reserved.
+leaveService.reserveOutstandingHolds()
+  .then((result) => {
+    const held = result.reserved.length;
+    const skipped = result.skipped.length;
+    if (!held && !skipped) return;
+    // eslint-disable-next-line no-console
+    console.log(`[leave] reserved ${held} already-applied request(s)`);
+    for (const row of result.skipped) {
+      // eslint-disable-next-line no-console
+      console.warn(`[leave] could not reserve ${row.name}: ${row.message}`);
+    }
+  })
+  .catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('[leave] could not reserve already-applied requests:', err.message);
+  });
+
 // Optional: schedule background jobs unless disabled.
 if (process.env.ENABLE_CRON !== 'false') {
   absentMarker.schedule();
@@ -33,7 +52,7 @@ if (process.env.ENABLE_CRON !== 'false') {
   attendanceReports.schedule();
   // eslint-disable-next-line no-console
   console.log(
-    'Cron scheduled: absent 23:30, reminders every minute, reports daily 23:45 / weekly Mon 08:00 / monthly 1st 08:15 (Asia/Karachi)'
+    'Cron scheduled: absent 23:30, reminders every minute, reports daily 23:45 / weekly Mon 08:00 / monthly 1st 08:15 (Asia/Karachi). Birthdays are triggered by n8n at 08:00.'
   );
 }
 

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const AttendancePunch = require('../src/models/AttendancePunch');
 const Employee = require('../src/models/Employee');
 const OfficeConfig = require('../src/models/OfficeConfig');
+const LeaveRequest = require('../src/models/LeaveRequest');
 const remoteWorkService = require('../src/services/remoteWorkService');
 const strikeService = require('../src/services/strikeService');
 const attendanceService = require('../src/services/attendanceService');
@@ -28,6 +29,7 @@ beforeEach(() => {
   remember(AttendancePunch, 'update');
   remember(Employee, 'get');
   remember(OfficeConfig, 'getSingleton');
+  remember(LeaveRequest, 'halfDaySessionOn');
   remember(remoteWorkService, 'isApprovedForDate');
   remember(strikeService, 'recomputeForEmployeeMonth');
 
@@ -42,6 +44,7 @@ beforeEach(() => {
     id: 'office-1',
     fields: { Latitude: 24.86, Longitude: 67.01, RadiusMeters: 100 },
   });
+  LeaveRequest.halfDaySessionOn = async () => null;
   remoteWorkService.isApprovedForDate = async () => false;
   strikeService.recomputeForEmployeeMonth = async () => {};
 });

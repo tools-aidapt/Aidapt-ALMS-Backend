@@ -7,14 +7,19 @@ const Employee = require('../models/Employee');
 const { ROLES } = require('../middleware/auth');
 const { resolveEmployeeRecordScope } = require('../utils/employeeRecordScope');
 const { forbidden, notFound } = require('../middleware/errorHandler');
+const { wantsHtml, sendDecisionPage, outcomeFromStatus } = require('../utils/decisionPage');
+const { HALF_DAY_SESSIONS } = require('../utils/halfDayLeave');
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
+// Set for a half day leave on one date. Null or omitted means full days.
+const halfDaySession = z.enum(HALF_DAY_SESSIONS).nullable().optional();
 
 const schemas = {
   submit: z.object({
     leaveType: z.enum(['Annual', 'Sick', 'Casual']),
     fromDate: dateStr,
     toDate: dateStr,
+    halfDaySession,
     reason: z.string().optional(),
     evidenceUrl: z.string().trim().max(2048).nullable().optional(),
   }),
@@ -23,6 +28,7 @@ const schemas = {
       leaveType: z.enum(['Annual', 'Sick', 'Casual']).optional(),
       fromDate: dateStr.optional(),
       toDate: dateStr.optional(),
+      halfDaySession,
       reason: z.string().optional(),
       evidenceUrl: z.string().trim().max(2048).nullable().optional(),
     })
@@ -124,6 +130,10 @@ const reject = asyncHandler(async (req, res) => {
 const decide = asyncHandler(async (req, res) => {
   const { token, action } = req.query;
   const request = await leaveService.decideByToken(req.params.id, token, action);
+  if (wantsHtml(req)) {
+    sendDecisionPage(res, 200, outcomeFromStatus(request.status));
+    return;
+  }
   res.json({ data: request });
 });
 
@@ -146,6 +156,10 @@ const rejectEvidence = asyncHandler(async (req, res) => {
 const decideEvidence = asyncHandler(async (req, res) => {
   const { token, action } = req.query;
   const request = await leaveService.decideEvidenceByToken(req.params.id, token, action);
+  if (wantsHtml(req)) {
+    sendDecisionPage(res, 200, outcomeFromStatus(request.status));
+    return;
+  }
   res.json({ data: request });
 });
 

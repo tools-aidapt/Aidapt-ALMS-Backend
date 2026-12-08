@@ -1,6 +1,7 @@
 'use strict';
 
 const env = require('../config/env');
+const { wantsHtml, isEmailDecision, sendDecisionPage } = require('../utils/decisionPage');
 
 /**
  * A typed application error. Services/controllers throw these; the central
@@ -51,6 +52,12 @@ function errorHandler(err, req, res, next) {
     // Log full stack for server-side faults only.
     // eslint-disable-next-line no-console
     console.error(`[${code}]`, err.stack || err.message);
+  }
+
+  if (isEmailDecision(req) && wantsHtml(req)) {
+    const title = status === 409 ? 'Already decided' : 'Could not record this';
+    sendDecisionPage(res, status, { title, message });
+    return;
   }
 
   res.status(status).json({ error: { code, message } });

@@ -21,6 +21,7 @@ const {
   round2,
 } = require('../utils/dateUtils');
 const { shiftLengthHours } = require('../utils/attendanceCalc');
+const { HALF_DAY_DAYS } = require('../utils/halfDayLeave');
 const { ROLES } = require('../middleware/auth');
 
 const DEFAULT_WORKING_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
@@ -112,7 +113,7 @@ async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
   }
 
   const { rows } = await query(
-    `SELECT employee_id, leave_type, from_date, to_date, days, reason
+    `SELECT employee_id, leave_type, from_date, to_date, days, half_day_session, reason
        FROM leave_requests
       WHERE status IN ('Approved', 'Awaiting Prescription', 'Prescription Submitted')
         AND employee_id = ANY($1::uuid[])
@@ -131,14 +132,18 @@ async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
     const leaveFrom = String(lr.from_date).slice(0, 10);
     const leaveTo = String(lr.to_date).slice(0, 10);
     const type = lr.leave_type || null;
+    const halfDaySession = lr.half_day_session || null;
     const datesInPeriod = [];
     for (const d of dateRangeInclusive(leaveFrom, leaveTo)) {
       if (d >= from && d <= to) {
-        set.add(d);
+        // A half day is not a leave day on the row: the other half is worked.
+        if (!halfDaySession) set.add(d);
         datesInPeriod.push(d);
       }
     }
-    const daysInPeriod = datesInPeriod.length;
+    const daysInPeriod = halfDaySession
+      ? datesInPeriod.length * HALF_DAY_DAYS
+      : datesInPeriod.length;
     if (type === 'Annual') meta.taken.annual += daysInPeriod;
     else if (type === 'Sick') meta.taken.sick += daysInPeriod;
     else if (type === 'Casual') meta.taken.casual += daysInPeriod;
@@ -149,6 +154,7 @@ async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
       toDate: leaveTo,
       endsOn: leaveTo,
       daysInPeriod,
+      halfDaySession,
       totalDays: lr.days != null ? Number(lr.days) : daysInPeriod,
       reason: lr.reason ? String(lr.reason) : null,
     });

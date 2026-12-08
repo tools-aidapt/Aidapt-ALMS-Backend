@@ -20,6 +20,7 @@ const {
   shouldCloseForMissingPrescription,
   addCalendarDays,
 } = require('../utils/sickLeaveEvidence');
+const { HALF_DAY_DAYS, HALF_DAY_SESSIONS, isHalfDaySession } = require('../utils/halfDayLeave');
 const { nowUtcIso, todayPktDateStr, dateRangeInclusive, dowForDateStr } = require('../utils/dateUtils');
 const {
   AppError,
@@ -62,6 +63,8 @@ function serialize(rec) {
     fromDate: f.FromDate || null,
     toDate: f.ToDate || null,
     days: f.Days ?? null,
+    isHalfDay: Boolean(f.HalfDaySession),
+    halfDaySession: f.HalfDaySession || null,
     reason: f.Reason || null,
     status: f.Status || null,
     approvalStage: approvalStage(f.Status),
@@ -204,6 +207,22 @@ async function computeLeaveDays(employee, fromDate, toDate) {
   return count;
 }
 
+/**
+ * Days to deduct for a request. A half day is one working date and counts 0.5.
+ * Empty session means a normal full-day range.
+ */
+async function requestedDays(employee, fromDate, toDate, halfDaySession) {
+  if (!halfDaySession) return computeLeaveDays(employee, fromDate, toDate);
+  if (!isHalfDaySession(halfDaySession)) {
+    throw badRequest(`halfDaySession must be one of ${HALF_DAY_SESSIONS.join(', ')}`);
+  }
+  if (fromDate !== toDate) {
+    throw badRequest('A half day leave must start and end on the same date', 'HALF_DAY_SINGLE_DATE');
+  }
+  const working = await computeLeaveDays(employee, fromDate, toDate);
+  return working > 0 ? HALF_DAY_DAYS : 0;
+}
+
 /** The person who gives final approval after the manager (Hitesh). */
 async function resolveFinalApprover() {
   const email = String(env.leave.finalApproverEmail || '').trim();
@@ -307,16 +326,17 @@ async function evidenceOnApply(employeeId, leaveType, days, evidenceUrl) {
  * Submit a leave request. Computes Days, stores a single-use decision token,
  * and emails only the employee's manager. Hitesh is emailed after that
  * manager approves. A doctor's prescription may be attached now, or later
- * when the employee is back.
+ * when the employee is back. A halfDaySession makes it a half day on one date.
  */
-async function submit(employeeId, { leaveType, fromDate, toDate, reason, evidenceUrl }) {
+async function submit(employeeId, { leaveType, fromDate, toDate, reason, evidenceUrl, halfDaySession }) {
   if (!LEAVE_TYPES.includes(leaveType)) {
     throw badRequest(`leaveType must be one of ${LEAVE_TYPES.join(', ')}`);
   }
   const employee = await Employee.get(employeeId);
   if (!employee) throw notFound('Employee not found');
 
-  const days = await computeLeaveDays(employee, fromDate, toDate);
+  const session = halfDaySession || null;
+  const days = await requestedDays(employee, fromDate, toDate, session);
   if (days <= 0) {
     throw badRequest('Requested range contains no working days', 'NO_WORKING_DAYS');
   }
@@ -332,19 +352,25 @@ async function submit(employeeId, { leaveType, fromDate, toDate, reason, evidenc
   const evidence = await evidenceOnApply(employeeId, leaveType, days, evidenceUrl);
   const finalApprover = await resolveFinalApprover();
   const token = generateDecisionToken();
-  const rec = await LeaveRequest.create({
-    Employee: [employeeId],
-    LeaveType: leaveType,
-    FromDate: fromDate,
-    ToDate: toDate,
-    Days: days,
-    Reason: reason || '',
-    EvidenceUrl: evidence,
-    Status: STATUS.PENDING,
-    Manager: [managerId],
-    FinalApprover: [finalApprover.id],
-    AppliedAt: nowUtcIso(),
-    DecisionToken: token,
+  const rec = await db.withTransaction(async (client) => {
+    await ensureHoldColumn(client);
+    await reserveBalance(client, employeeId, leaveType, days);
+    return LeaveRequest.create({
+      Employee: [employeeId],
+      LeaveType: leaveType,
+      FromDate: fromDate,
+      ToDate: toDate,
+      Days: days,
+      HalfDaySession: session,
+      Reason: reason || '',
+      EvidenceUrl: evidence,
+      Status: STATUS.PENDING,
+      Manager: [managerId],
+      FinalApprover: [finalApprover.id],
+      AppliedAt: nowUtcIso(),
+      DecisionToken: token,
+      BalanceHeld: true,
+    }, client);
   });
 
   const manager = await Employee.get(managerId);
@@ -364,13 +390,141 @@ async function submit(employeeId, { leaveType, fromDate, toDate, reason, evidenc
 // Whitelist of leave-type -> balance column, so it can be interpolated safely.
 const BALANCE_COLUMN = { Annual: 'annual', Sick: 'sick', Casual: 'casual' };
 
-async function lockLeaveStatus(client, requestId) {
+// One ALTER per process. New requests set balance_held; older rows stay false.
+let holdColumnReady = false;
+async function ensureHoldColumn(client) {
+  if (holdColumnReady) return;
+  const runner = client || db;
+  await runner.query(
+    `ALTER TABLE leave_requests ADD COLUMN IF NOT EXISTS balance_held boolean NOT NULL DEFAULT false`
+  );
+  holdColumnReady = true;
+}
+
+async function lockLeaveRow(client, requestId) {
   const { rows } = await client.query(
-    `SELECT status FROM leave_requests WHERE id = $1 FOR UPDATE`,
+    `SELECT status, balance_held, leave_type, days, employee_id
+       FROM leave_requests WHERE id = $1 FOR UPDATE`,
     [requestId]
   );
   if (!rows[0]) throw notFound('Leave request not found');
-  return rows[0].status;
+  const row = rows[0];
+  return {
+    status: row.status,
+    balanceHeld: Boolean(row.balance_held),
+    leaveType: row.leave_type,
+    days: Number(row.days),
+    employeeId: row.employee_id,
+  };
+}
+
+async function lockLeaveStatus(client, requestId) {
+  const row = await lockLeaveRow(client, requestId);
+  return row.status;
+}
+
+/** delta < 0 takes days off. delta > 0 puts them back. */
+async function adjustBalance(client, employeeId, leaveType, delta) {
+  const col = BALANCE_COLUMN[leaveType];
+  if (!col) throw conflict('Unknown leave type', 'BAD_LEAVE_TYPE');
+  const amount = Number(delta);
+  if (!Number.isFinite(amount) || amount === 0) return;
+  const { rows } = await client.query(
+    `SELECT ${col} AS bal FROM leave_balances WHERE employee_id = $1 FOR UPDATE`,
+    [employeeId]
+  );
+  if (!rows[0]) throw conflict('No leave balance record for employee', 'NO_BALANCE');
+  const current = Number(rows[0].bal);
+  if (amount < 0 && current < -amount) {
+    throw conflict(
+      `Insufficient ${leaveType} balance: have ${current}, need ${-amount}`,
+      'INSUFFICIENT_BALANCE'
+    );
+  }
+  await client.query(
+    `UPDATE leave_balances SET ${col} = ${col} + $1 WHERE employee_id = $2`,
+    [amount, employeeId]
+  );
+}
+
+function reserveBalance(client, employeeId, leaveType, days) {
+  return adjustBalance(client, employeeId, leaveType, -Number(days));
+}
+
+function releaseBalance(client, employeeId, leaveType, days) {
+  return adjustBalance(client, employeeId, leaveType, Number(days));
+}
+
+/** Still open, and not deducted under the old approve-time rule. */
+const UNCONFIRMED_STATUSES = [
+  STATUS.PENDING,
+  STATUS.MANAGER_APPROVED,
+  STATUS.AWAITING_PRESCRIPTION,
+  STATUS.PRESCRIPTION_SUBMITTED,
+];
+
+/**
+ * Reserve days for requests that were submitted before this rule. Approved
+ * requests were already deducted and are left alone. A request that no longer
+ * fits the remaining balance stays unreserved, so a later approval still tries
+ * once rather than driving the balance below zero.
+ */
+async function reserveOutstandingHolds() {
+  await ensureHoldColumn();
+  const { rows } = await db.query(
+    `SELECT r.id, e.name AS employee_name
+       FROM leave_requests r
+       JOIN employees e ON e.id = r.employee_id
+      WHERE r.balance_held = false
+        AND r.status = ANY($1::text[])
+      ORDER BY r.applied_at ASC, r.id ASC`,
+    [UNCONFIRMED_STATUSES]
+  );
+  const reserved = [];
+  const skipped = [];
+  for (const item of rows) {
+    try {
+      const outcome = await db.withTransaction(async (client) => {
+        const row = await lockLeaveRow(client, item.id);
+        if (!UNCONFIRMED_STATUSES.includes(row.status) || row.balanceHeld) return null;
+        await reserveBalance(client, row.employeeId, row.leaveType, row.days);
+        await client.query(`UPDATE leave_requests SET balance_held = true WHERE id = $1`, [item.id]);
+        return row;
+      });
+      if (outcome) {
+        reserved.push({
+          id: item.id,
+          name: item.employee_name,
+          leaveType: outcome.leaveType,
+          days: outcome.days,
+        });
+      }
+    } catch (err) {
+      if (err.code === 'INSUFFICIENT_BALANCE' || err.code === 'NO_BALANCE') {
+        skipped.push({ id: item.id, name: item.employee_name, message: err.message });
+        continue;
+      }
+      throw err;
+    }
+  }
+  return { reserved, skipped };
+}
+
+/**
+ * Move a reservation onto the request as it is now. A rejected request has
+ * already been refunded, so editing it reserves the new days again.
+ */
+async function retargetHold(client, { employeeId, held, fromType, fromDays, toType, toDays }) {
+  const from = Number(fromDays);
+  const to = Number(toDays);
+  if (held && fromType === toType) {
+    const delta = to - from;
+    if (delta > 0) await reserveBalance(client, employeeId, toType, delta);
+    else if (delta < 0) await releaseBalance(client, employeeId, fromType, -delta);
+    return;
+  }
+  if (held) await releaseBalance(client, employeeId, fromType, from);
+  await reserveBalance(client, employeeId, toType, to);
 }
 
 async function notifyEmployee(request, decision, stage, { note, subject } = {}) {
@@ -395,16 +549,21 @@ async function notifyEmployee(request, decision, stage, { note, subject } = {}) 
 }
 
 /**
- * Deduct the leave balance and mark the request Approved.
- * `expected` locks the status this transition requires. When it is omitted,
- * the open states are Manager Approved, or Pending when allowPending is set.
+ * Mark the request Approved. A request that reserved its days on apply only
+ * confirms that reservation. An older request, which never reserved anything,
+ * deducts now. `expected` locks the status this transition requires. When it
+ * is omitted, the open states are Manager Approved, or Pending when
+ * allowPending is set.
+ * @returns {{ alreadyHeld: boolean }}
  */
 async function deductBalanceAndApprove(client, request, decidedById, { allowPending = false, expected } = {}) {
+  await ensureHoldColumn(client);
   const employeeId = (request.fields.Employee || [])[0];
   const col = BALANCE_COLUMN[request.fields.LeaveType];
   if (!col) throw conflict('Unknown leave type', 'BAD_LEAVE_TYPE');
   const days = request.fields.Days;
-  const status = await lockLeaveStatus(client, request.id);
+  const row = await lockLeaveRow(client, request.id);
+  const status = row.status;
   const allowed = expected
     ? status === expected
     : status === STATUS.MANAGER_APPROVED || (allowPending && status === STATUS.PENDING);
@@ -420,34 +579,39 @@ async function deductBalanceAndApprove(client, request, decidedById, { allowPend
     );
   }
 
-  const { rows } = await client.query(
-    `SELECT ${col} AS bal FROM leave_balances WHERE employee_id = $1 FOR UPDATE`,
-    [employeeId]
-  );
-  if (!rows[0]) throw conflict('No leave balance record for employee', 'NO_BALANCE');
-  const current = Number(rows[0].bal);
-  if (current < days) {
-    throw conflict(
-      `Insufficient ${request.fields.LeaveType} balance: have ${current}, need ${days}`,
-      'INSUFFICIENT_BALANCE'
+  if (!row.balanceHeld) {
+    const { rows } = await client.query(
+      `SELECT ${col} AS bal FROM leave_balances WHERE employee_id = $1 FOR UPDATE`,
+      [employeeId]
+    );
+    if (!rows[0]) throw conflict('No leave balance record for employee', 'NO_BALANCE');
+    const current = Number(rows[0].bal);
+    if (current < days) {
+      throw conflict(
+        `Insufficient ${request.fields.LeaveType} balance: have ${current}, need ${days}`,
+        'INSUFFICIENT_BALANCE'
+      );
+    }
+    await client.query(
+      `UPDATE leave_balances SET ${col} = ${col} - $1 WHERE employee_id = $2`,
+      [days, employeeId]
     );
   }
   await client.query(
-    `UPDATE leave_balances SET ${col} = ${col} - $1 WHERE employee_id = $2`,
-    [days, employeeId]
-  );
-  await client.query(
     `UPDATE leave_requests
-       SET status = $1, decided_at = now(), decided_by = $2, decision_token = NULL
+       SET status = $1, decided_at = now(), decided_by = $2, decision_token = NULL,
+           balance_held = false
      WHERE id = $3`,
     [STATUS.APPROVED, decidedById, request.id]
   );
+  return { alreadyHeld: row.balanceHeld };
 }
 
 /**
  * Manager approved. Move the request to Hitesh and email him a fresh token.
- * Balance is not touched yet. If the applicant is Hitesh, the manager's
- * approval is final — he cannot be asked to approve his own leave.
+ * The days were already taken off when the employee applied. If the applicant
+ * is Hitesh, the manager's approval is final — he cannot be asked to approve
+ * his own leave.
  */
 async function grantManagerApproval(request, managerId) {
   const employeeId = (request.fields.Employee || [])[0];
@@ -493,7 +657,9 @@ async function grantManagerApproval(request, managerId) {
 
 /**
  * Hitesh approved sick leave that still needs a prescription. The employee is
- * on leave, but the balance is not deducted until their manager accepts the file.
+ * on leave. Days reserved at apply stay off the balance until the prescription
+ * is accepted, and go back if it never is. An older request that was not
+ * reserved still waits until the manager accepts the file.
  */
 async function grantProvisionalApproval(request, decidedById, { allowPending = false } = {}) {
   await db.withTransaction(async (client) => {
@@ -523,11 +689,14 @@ async function grantProvisionalApproval(request, decidedById, { allowPending = f
   const employeeId = (updated.fields.Employee || [])[0];
   const employee = employeeId ? await Employee.get(employeeId) : null;
 
+  const held = Boolean(request.fields.BalanceHeld);
   if (updated.fields.EvidenceUrl) {
     await emailEvidenceReview(updated, employee);
     await notifyEmployee(updated, 'Provisionally approved', 'provisional', {
       subject: 'Your sick leave is provisionally approved',
-      note: "Your doctor's prescription is with your manager. Your sick balance is not deducted until they accept it.",
+      note: held
+        ? "Your doctor's prescription is with your manager. The days already came off your balance when you applied. They go back only if the prescription is not accepted."
+        : "Your doctor's prescription is with your manager. Your sick balance is not deducted until they accept it.",
     });
     return withPeople(serialize(updated));
   }
@@ -535,16 +704,18 @@ async function grantProvisionalApproval(request, decidedById, { allowPending = f
   const returnDay = await returnDayFor(employee, updated.fields.ToDate);
   await notifyEmployee(updated, 'Provisionally approved', 'provisional', {
     subject: 'Your sick leave is provisionally approved',
-    note: `Upload a doctor's prescription on or after ${returnDay}, when you are back. Your sick balance is not deducted until your manager accepts that file. If it is still missing at the end of that day, these dates will show as absent.`,
+    note: held
+      ? `Upload a doctor's prescription on or after ${returnDay}, when you are back. The days already came off your balance when you applied. If the file is still missing at the end of that day, these dates will show as absent and the days go back.`
+      : `Upload a doctor's prescription on or after ${returnDay}, when you are back. Your sick balance is not deducted until your manager accepts that file. If it is still missing at the end of that day, these dates will show as absent.`,
   });
   return withPeople(serialize(updated));
 }
 
 /**
- * Final approval. Deducts balance and marks the request Approved, except
- * sick leave of 2 or more working days, which stays provisional until the
- * prescription is accepted. Atomic with a row lock so a double-click cannot
- * deduct twice.
+ * Final approval. Confirms a reservation made when the employee applied, or
+ * deducts now for an older request that was never reserved. Sick leave of 2
+ * or more working days stays provisional until the prescription is accepted.
+ * Atomic with a row lock so a double-click cannot deduct twice.
  * @param {{ allowPending?: boolean }} [opts] true only when the applicant is
  *   the final approver, so the manager's yes closes the request.
  */
@@ -553,22 +724,30 @@ async function grantFinalApproval(request, decidedById, { allowPending = false }
     return grantProvisionalApproval(request, decidedById, { allowPending });
   }
 
-  await db.withTransaction(async (client) => {
-    await deductBalanceAndApprove(client, request, decidedById, { allowPending });
+  const outcome = await db.withTransaction(async (client) => {
+    return deductBalanceAndApprove(client, request, decidedById, { allowPending });
   });
 
   const updated = await LeaveRequest.get(request.id);
-  await notifyEmployee(updated, STATUS.APPROVED, 'final');
+  await notifyEmployee(updated, STATUS.APPROVED, 'final', {
+    note: outcome.alreadyHeld
+      ? 'This confirms the days already taken off your balance when you applied.'
+      : 'The days have been deducted from your balance.',
+  });
   return withPeople(serialize(updated));
 }
 
-/** Reject at either step. Does not change the leave balance. */
+/** Reject at either step. A reserved balance is put back. */
 async function rejectLeave(request, decidedById) {
   const stage = request.fields.Status === STATUS.MANAGER_APPROVED ? 'final' : 'manager';
-  await db.withTransaction(async (client) => {
-    const status = await lockLeaveStatus(client, request.id);
-    if (status !== STATUS.PENDING && status !== STATUS.MANAGER_APPROVED) {
-      throw conflict(`Request already ${status}`, 'ALREADY_DECIDED');
+  const released = await db.withTransaction(async (client) => {
+    await ensureHoldColumn(client);
+    const row = await lockLeaveRow(client, request.id);
+    if (row.status !== STATUS.PENDING && row.status !== STATUS.MANAGER_APPROVED) {
+      throw conflict(`Request already ${row.status}`, 'ALREADY_DECIDED');
+    }
+    if (row.balanceHeld) {
+      await releaseBalance(client, row.employeeId, row.leaveType, row.days);
     }
     await LeaveRequest.update(
       request.id,
@@ -577,13 +756,19 @@ async function rejectLeave(request, decidedById) {
         DecidedAt: nowUtcIso(),
         DecidedBy: decidedById ? [decidedById] : [],
         DecisionToken: '',
+        BalanceHeld: false,
       },
       client
     );
+    return row.balanceHeld;
   });
 
   const updated = await LeaveRequest.get(request.id);
-  await notifyEmployee(updated, STATUS.REJECTED, stage);
+  await notifyEmployee(updated, STATUS.REJECTED, stage, {
+    note: released
+      ? 'The days are back on your leave balance.'
+      : 'Your leave balance is unchanged.',
+  });
   return withPeople(serialize(updated));
 }
 
@@ -750,7 +935,7 @@ async function emailEvidenceReview(request, employee) {
   }
 }
 
-/** Assigned manager accepts the file. This deducts the sick balance. */
+/** Assigned manager accepts the file. This confirms the reserved sick days. */
 async function acceptEvidence(requestId, caller) {
   const request = await LeaveRequest.get(requestId);
   if (!request) throw notFound('Leave request not found');
@@ -759,8 +944,8 @@ async function acceptEvidence(requestId, caller) {
     throw conflict('There is no prescription waiting for review', 'EVIDENCE_NOT_SUBMITTED');
   }
 
-  await db.withTransaction(async (client) => {
-    await deductBalanceAndApprove(client, request, caller.id, {
+  const outcome = await db.withTransaction(async (client) => {
+    return deductBalanceAndApprove(client, request, caller.id, {
       expected: STATUS.PRESCRIPTION_SUBMITTED,
     });
   });
@@ -768,7 +953,9 @@ async function acceptEvidence(requestId, caller) {
   const updated = await LeaveRequest.get(requestId);
   await notifyEmployee(updated, STATUS.APPROVED, 'evidence', {
     subject: 'Your sick leave prescription was accepted',
-    note: 'Your manager accepted the prescription. The sick days have been deducted from your balance.',
+    note: outcome.alreadyHeld
+      ? 'Your manager accepted the prescription. The sick days stay off your balance.'
+      : 'Your manager accepted the prescription. The sick days have been deducted from your balance.',
   });
   return withPeople(serialize(updated));
 }
@@ -791,16 +978,40 @@ async function rejectEvidence(requestId, caller) {
   const over = returnWindowOver(todayPktDateStr(), returnDay);
   const next = over ? STATUS.PRESCRIPTION_MISSING : STATUS.AWAITING_PRESCRIPTION;
 
-  const updated = await LeaveRequest.update(requestId, {
-    Status: next,
-    EvidenceUrl: null,
-    DecisionToken: '',
-  });
+  let released = false;
+  let updated;
+  if (over && request.fields.BalanceHeld) {
+    updated = await db.withTransaction(async (client) => {
+      await ensureHoldColumn(client);
+      const row = await lockLeaveRow(client, requestId);
+      if (row.status !== STATUS.PRESCRIPTION_SUBMITTED) {
+        throw conflict('There is no prescription waiting for review', 'EVIDENCE_NOT_SUBMITTED');
+      }
+      if (row.balanceHeld) {
+        await releaseBalance(client, row.employeeId, row.leaveType, row.days);
+        released = true;
+      }
+      return LeaveRequest.update(requestId, {
+        Status: next,
+        EvidenceUrl: null,
+        DecisionToken: '',
+        BalanceHeld: false,
+      }, client);
+    });
+  } else {
+    updated = await LeaveRequest.update(requestId, {
+      Status: next,
+      EvidenceUrl: null,
+      DecisionToken: '',
+    });
+  }
 
   if (over) {
     await notifyEmployee(updated, 'Prescription missing', 'evidence', {
       subject: 'Your sick leave was closed — prescription rejected',
-      note: `Your manager rejected the prescription and ${returnDay} has already ended. Those dates will show as absent, and your sick balance was not deducted.`,
+      note: released
+        ? `Your manager rejected the prescription and ${returnDay} has already ended. Those dates will show as absent, and the days are back on your balance.`
+        : `Your manager rejected the prescription and ${returnDay} has already ended. Those dates will show as absent, and your sick balance was not deducted.`,
     });
   } else {
     await notifyEmployee(updated, 'Prescription rejected', 'evidence', {
@@ -854,16 +1065,38 @@ async function closeMissingPrescriptions(dateStr = todayPktDateStr()) {
     ) {
       continue;
     }
-    await LeaveRequest.update(rec.id, {
-      Status: STATUS.PRESCRIPTION_MISSING,
-      EvidenceUrl: null,
-      DecisionToken: '',
-      DecidedAt: nowUtcIso(),
-    });
+    let released = false;
+    if (rec.fields.BalanceHeld) {
+      await db.withTransaction(async (client) => {
+        await ensureHoldColumn(client);
+        const row = await lockLeaveRow(client, rec.id);
+        if (row.status !== STATUS.AWAITING_PRESCRIPTION) return;
+        if (row.balanceHeld) {
+          await releaseBalance(client, row.employeeId, row.leaveType, row.days);
+          released = true;
+        }
+        await LeaveRequest.update(rec.id, {
+          Status: STATUS.PRESCRIPTION_MISSING,
+          EvidenceUrl: null,
+          DecisionToken: '',
+          DecidedAt: nowUtcIso(),
+          BalanceHeld: false,
+        }, client);
+      });
+    } else {
+      await LeaveRequest.update(rec.id, {
+        Status: STATUS.PRESCRIPTION_MISSING,
+        EvidenceUrl: null,
+        DecisionToken: '',
+        DecidedAt: nowUtcIso(),
+      });
+    }
     const updated = await LeaveRequest.get(rec.id);
     await notifyEmployee(updated, 'Prescription missing', 'evidence', {
       subject: 'Your sick leave was closed — prescription missing',
-      note: `The doctor's prescription was still missing at the end of ${returnDay}. Those dates will show as absent, and your sick balance was not deducted.`,
+      note: released
+        ? `The doctor's prescription was still missing at the end of ${returnDay}. Those dates will show as absent, and the days are back on your balance.`
+        : `The doctor's prescription was still missing at the end of ${returnDay}. Those dates will show as absent, and your sick balance was not deducted.`,
     });
     closed += 1;
   }
@@ -909,6 +1142,11 @@ async function updateRequest(requestId, employeeId, patch) {
   const fromDate = patch.fromDate ?? request.fields.FromDate;
   const toDate = patch.toDate ?? request.fields.ToDate;
   const reason = patch.reason ?? request.fields.Reason ?? '';
+  // null turns a half day back into a full-day request.
+  const halfDaySession =
+    patch.halfDaySession !== undefined
+      ? patch.halfDaySession || null
+      : request.fields.HalfDaySession || null;
 
   if (!LEAVE_TYPES.includes(leaveType)) {
     throw badRequest(`leaveType must be one of ${LEAVE_TYPES.join(', ')}`);
@@ -917,7 +1155,7 @@ async function updateRequest(requestId, employeeId, patch) {
   const employee = await Employee.get(employeeId);
   if (!employee) throw notFound('Employee not found');
 
-  const days = await computeLeaveDays(employee, fromDate, toDate);
+  const days = await requestedDays(employee, fromDate, toDate, halfDaySession);
   if (days <= 0) {
     throw badRequest('Requested range contains no working days', 'NO_WORKING_DAYS');
   }
@@ -938,21 +1176,38 @@ async function updateRequest(requestId, employeeId, patch) {
   const evidence = await evidenceOnApply(employeeId, leaveType, days, keptEvidence);
   const finalApprover = await resolveFinalApprover();
   const token = generateDecisionToken();
-  await LeaveRequest.update(requestId, {
-    LeaveType: leaveType,
-    FromDate: fromDate,
-    ToDate: toDate,
-    Days: days,
-    Reason: reason,
-    EvidenceUrl: evidence,
-    Status: STATUS.PENDING,
-    Manager: [managerId],
-    FinalApprover: [finalApprover.id],
-    ManagerApprovedAt: null,
-    ManagerApprovedBy: [],
-    DecidedAt: null,
-    DecidedBy: [],
-    DecisionToken: token,
+  await db.withTransaction(async (client) => {
+    await ensureHoldColumn(client);
+    const row = await lockLeaveRow(client, requestId);
+    if (row.status !== STATUS.PENDING && row.status !== STATUS.REJECTED) {
+      throw conflict('This leave request can no longer be edited', 'ALREADY_DECIDED');
+    }
+    await retargetHold(client, {
+      employeeId,
+      held: row.balanceHeld,
+      fromType: row.leaveType,
+      fromDays: row.days,
+      toType: leaveType,
+      toDays: days,
+    });
+    await LeaveRequest.update(requestId, {
+      LeaveType: leaveType,
+      FromDate: fromDate,
+      ToDate: toDate,
+      Days: days,
+      HalfDaySession: halfDaySession,
+      Reason: reason,
+      EvidenceUrl: evidence,
+      Status: STATUS.PENDING,
+      Manager: [managerId],
+      FinalApprover: [finalApprover.id],
+      ManagerApprovedAt: null,
+      ManagerApprovedBy: [],
+      DecidedAt: null,
+      DecidedBy: [],
+      DecisionToken: token,
+      BalanceHeld: true,
+    }, client);
   });
 
   const updated = await LeaveRequest.get(requestId);
@@ -991,7 +1246,17 @@ async function deleteRequest(requestId, employeeId) {
     throw conflict('This leave request can no longer be deleted', 'ALREADY_DECIDED');
   }
 
-  await LeaveRequest.remove(requestId);
+  await db.withTransaction(async (client) => {
+    await ensureHoldColumn(client);
+    const row = await lockLeaveRow(client, requestId);
+    if (LOCKED_FROM_EMPLOYEE.has(row.status)) {
+      throw conflict('This leave request can no longer be deleted', 'ALREADY_DECIDED');
+    }
+    if (row.balanceHeld) {
+      await releaseBalance(client, row.employeeId, row.leaveType, row.days);
+    }
+    await client.query(`DELETE FROM leave_requests WHERE id = $1`, [requestId]);
+  });
   return { id: requestId, deleted: true };
 }
 
@@ -1096,6 +1361,7 @@ module.exports = {
   decideEvidenceByToken,
   closeMissingPrescriptions,
   deductBalanceAndApprove,
+  reserveOutstandingHolds,
   returnDayFor,
   list,
   listPendingForApprover,
