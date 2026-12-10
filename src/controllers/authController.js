@@ -3,11 +3,12 @@
 const { z } = require('zod');
 const { asyncHandler } = require('../utils/asyncHandler');
 const authService = require('../services/authService');
-const emailService = require('../services/emailService');
 const Employee = require('../models/Employee');
-const LeaveBalance = require('../models/LeaveBalance');
-const env = require('../config/env');
+const Shift = require('../models/Shift');
 const { forbidden } = require('../middleware/errorHandler');
+const { setSessionCookie, clearSessionCookie } = require('../middleware/auth');
+
+const DEFAULT_WORKING_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
 const schemas = {
   login: z.object({
@@ -46,68 +47,26 @@ const schemas = {
 const login = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
   const result = await authService.login(email, password);
+  setSessionCookie(res, result.token);
   res.json({ data: result });
 });
 
 /**
- * Public self-registration. Creates a Supabase auth user, then a matching
- * Employee row (id == auth user id) as a plain Active Employee, seeds a zeroed
- * leave balance, and returns a session token. Role/manager/shift are assigned
- * later by HR Admin. If the profile insert fails, the auth user is rolled back.
+ * Public self-registration is closed. HR creates the employee, which is the
+ * only path that sets role, shift, and manager before the person can sign in.
  */
 const register = asyncHandler(async (req, res) => {
-  const b = req.body;
-
-  const { userId } = await authService.createAuthUser({
-    email: b.email,
-    password: b.password,
-    name: b.name,
-  });
-
-  try {
-    const fields = {
-      Name: b.name,
-      Email: b.email,
-      Role: 'Employee',
-      Status: 'Active',
-      // New self-registered employees start on Probation; HR Admin promotes to
-      // Full-time later.
-      EmploymentStatus: 'Probation',
-    };
-    if (b.dateOfJoining) fields.DateOfJoining = b.dateOfJoining;
-    if (b.phoneNo) fields.PhoneNo = b.phoneNo;
-    if (b.emergencyPhoneNo) fields.EmergencyPhoneNo = b.emergencyPhoneNo;
-    if (b.address) fields.Address = b.address;
-    if (b.bankName) fields.BankName = b.bankName;
-    if (b.bankAccountNo) fields.BankAccountNo = b.bankAccountNo;
-    if (b.monthlySalary !== undefined) fields.MonthlySalary = Number(b.monthlySalary);
-
-    const emp = await Employee.createWithId(userId, fields);
-    await LeaveBalance.create({ Employee: [userId], Annual: 0, Sick: 0, Casual: 0 });
-
-    try {
-      await emailService.sendMail({
-        to: b.email,
-        subject: 'Welcome to ALMS',
-        html: `<p>Hi ${b.name}, your account is ready. Sign in at ${env.appBaseUrl}.</p>`,
-      });
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error('[auth] welcome email failed:', err.message);
-    }
-
-    const { token } = await authService.login(b.email, b.password);
-    res.status(201).json({ data: { token, user: authService.publicProfile(emp) } });
-  } catch (err) {
-    // Roll back the orphaned auth user so the email can be reused.
-    await authService.deleteAuthUser(userId);
-    throw err;
-  }
+  throw forbidden(
+    'Accounts are created by HR. Ask your administrator to add you.',
+    'REGISTRATION_DISABLED'
+  );
 });
 
 const logout = asyncHandler(async (req, res) => {
-  const token = (req.headers.authorization || '').split(' ')[1];
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (token) await authService.logout(token);
+  clearSessionCookie(res);
   res.json({ data: { loggedOut: true } });
 });
 
@@ -116,7 +75,19 @@ const me = asyncHandler(async (req, res) => {
   if (!employee) {
     throw forbidden('Your account is not set up. Contact your administrator.', 'NOT_PROVISIONED');
   }
-  res.json({ data: authService.publicProfile(employee) });
+  const shiftId = (employee.fields.AssignedShift || [])[0] || null;
+  const shift = shiftId ? await Shift.get(shiftId) : null;
+  const workingDays =
+    shift && shift.fields.WorkingDays && shift.fields.WorkingDays.length
+      ? shift.fields.WorkingDays
+      : DEFAULT_WORKING_DAYS;
+  res.json({
+    data: {
+      ...authService.publicProfile(employee),
+      isLeadership: Boolean(req.user.isLeadership),
+      workingDays,
+    },
+  });
 });
 
 // Public. Always 200 with a generic message so it can't be used to probe which

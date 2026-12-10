@@ -53,6 +53,7 @@ describe('leave balance is reserved on apply', () => {
           balance += Number(params[0]);
           return { rows: [] };
         }
+        if (String(sql).includes('status = ANY')) return { rows: [] };
         if (String(sql).includes('FROM leave_requests')) {
           return {
             rows: [{
@@ -158,6 +159,7 @@ describe('leave balance is reserved on apply', () => {
     const client = {
       async query(sql, params) {
         queries.push({ sql, params });
+        if (String(sql).includes('status = ANY')) return { rows: [] };
         if (String(sql).includes('FROM leave_requests')) {
           return {
             rows: [{
@@ -195,6 +197,7 @@ describe('leave balance is reserved on apply', () => {
     db.withTransaction = async (fn) => fn({
       async query(sql, params) {
         seen.push({ sql: String(sql), params });
+        if (String(sql).includes('status = ANY')) return { rows: [] };
         if (String(sql).includes('FROM leave_requests')) {
           return {
             rows: [{
@@ -229,6 +232,7 @@ describe('leave balance is reserved on apply', () => {
     };
     db.withTransaction = async (fn) => fn({
       async query(sql) {
+        if (String(sql).includes('status = ANY')) return { rows: [] };
         if (String(sql).includes('FROM leave_requests')) {
           return {
             rows: [{

@@ -22,8 +22,19 @@ const SENSITIVE_KEYS = new Set(
     'token',
     'passwordhash',
     'authorization',
+    'monthlysalary',
+    'bankaccountno',
+    'bankaccountholdername',
+    'iban',
+    'bankname',
+    'cnicfronturl',
+    'cnicbackurl',
   ].map((k) => k.toLowerCase())
 );
+
+function pathOnly(url) {
+  return String(url || '').split('?')[0];
+}
 
 const MAX_BODY_CHARS = 4000;
 
@@ -71,7 +82,7 @@ function requestLogger(req, res, next) {
       type: 'request',
       id,
       method: req.method,
-      url: req.originalUrl,
+      url: pathOnly(req.originalUrl),
       ip: req.ip,
       query: hasBody(req.query) ? redact(req.query) : undefined,
       body: hasBody(req.body) ? forLog(req.body) : undefined,
@@ -93,7 +104,7 @@ function requestLogger(req, res, next) {
         type: 'response',
         id,
         method: req.method,
-        url: req.originalUrl,
+        url: pathOnly(req.originalUrl),
         status: res.statusCode,
         durationMs: Date.now() - start,
         body: isFinanceResponse(req.originalUrl) ? '[REDACTED]' : forLog(res.locals.__responseBody),

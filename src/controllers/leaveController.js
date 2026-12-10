@@ -7,7 +7,7 @@ const Employee = require('../models/Employee');
 const { ROLES } = require('../middleware/auth');
 const { resolveEmployeeRecordScope } = require('../utils/employeeRecordScope');
 const { forbidden, notFound } = require('../middleware/errorHandler');
-const { wantsHtml, sendDecisionPage, outcomeFromStatus } = require('../utils/decisionPage');
+const { wantsHtml, sendDecisionPage, sendConfirmPage, outcomeFromStatus } = require('../utils/decisionPage');
 const { HALF_DAY_SESSIONS } = require('../utils/halfDayLeave');
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -126,9 +126,33 @@ const reject = asyncHandler(async (req, res) => {
   res.json({ data: request });
 });
 
-// Public, token-gated endpoint hit from the approval email.
-const decide = asyncHandler(async (req, res) => {
+function confirmOrRefuse(req, res, { title, message, actionLabel, postPath }) {
   const { token, action } = req.query;
+  if (wantsHtml(req)) {
+    sendConfirmPage(res, { title, message, actionLabel, token, action, postPath });
+    return;
+  }
+  res.status(405).json({
+    error: {
+      code: 'CONFIRM_REQUIRED',
+      message: 'POST this URL with the token and action to record the decision.',
+    },
+  });
+}
+
+// Public email link. GET only shows a confirmation page. POST records it.
+const previewDecide = asyncHandler(async (req, res) => {
+  const action = req.query.action;
+  confirmOrRefuse(req, res, {
+    title: action === 'reject' ? 'Reject this leave?' : 'Approve this leave?',
+    message: 'Nothing is recorded until you confirm. Opening this link does not approve or reject it.',
+    actionLabel: action === 'reject' ? 'Confirm reject' : 'Confirm approve',
+    postPath: `/api/leave/requests/${req.params.id}/decide`,
+  });
+});
+
+const decide = asyncHandler(async (req, res) => {
+  const { token, action } = req.body;
   const request = await leaveService.decideByToken(req.params.id, token, action);
   if (wantsHtml(req)) {
     sendDecisionPage(res, 200, outcomeFromStatus(request.status));
@@ -152,9 +176,18 @@ const rejectEvidence = asyncHandler(async (req, res) => {
   res.json({ data: request });
 });
 
-// Public, token-gated endpoint hit from the prescription review email.
+const previewDecideEvidence = asyncHandler(async (req, res) => {
+  const action = req.query.action;
+  confirmOrRefuse(req, res, {
+    title: action === 'reject' ? 'Do not accept this prescription?' : 'Accept this prescription?',
+    message: 'Nothing is recorded until you confirm. Opening this link does not accept or reject it.',
+    actionLabel: action === 'reject' ? 'Confirm reject' : 'Confirm accept',
+    postPath: `/api/leave/requests/${req.params.id}/evidence/decide`,
+  });
+});
+
 const decideEvidence = asyncHandler(async (req, res) => {
-  const { token, action } = req.query;
+  const { token, action } = req.body;
   const request = await leaveService.decideEvidenceByToken(req.params.id, token, action);
   if (wantsHtml(req)) {
     sendDecisionPage(res, 200, outcomeFromStatus(request.status));
@@ -197,10 +230,12 @@ module.exports = {
   remove,
   approve,
   reject,
+  previewDecide,
   decide,
   submitEvidence,
   acceptEvidence,
   rejectEvidence,
+  previewDecideEvidence,
   decideEvidence,
   balances,
   setBalance,

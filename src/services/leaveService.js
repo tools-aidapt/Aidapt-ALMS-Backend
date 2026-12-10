@@ -354,6 +354,8 @@ async function submit(employeeId, { leaveType, fromDate, toDate, reason, evidenc
   const token = generateDecisionToken();
   const rec = await db.withTransaction(async (client) => {
     await ensureHoldColumn(client);
+    await lockBalance(client, employeeId);
+    await assertNoOverlap(client, employeeId, fromDate, toDate);
     await reserveBalance(client, employeeId, leaveType, days);
     return LeaveRequest.create({
       Employee: [employeeId],
@@ -449,6 +451,43 @@ async function adjustBalance(client, employeeId, leaveType, delta) {
 
 function reserveBalance(client, employeeId, leaveType, days) {
   return adjustBalance(client, employeeId, leaveType, -Number(days));
+}
+
+const OVERLAP_STATUSES = [
+  STATUS.PENDING,
+  STATUS.MANAGER_APPROVED,
+  STATUS.APPROVED,
+  STATUS.AWAITING_PRESCRIPTION,
+  STATUS.PRESCRIPTION_SUBMITTED,
+];
+
+/** Serialize leave writes for one employee so two requests cannot cover the same dates. */
+async function lockBalance(client, employeeId) {
+  const { rows } = await client.query(
+    `SELECT annual AS bal FROM leave_balances WHERE employee_id = $1 FOR UPDATE`,
+    [employeeId]
+  );
+  if (!rows[0]) throw conflict('No leave balance record for employee', 'NO_BALANCE');
+}
+
+async function assertNoOverlap(client, employeeId, fromDate, toDate, exceptId) {
+  const params = [employeeId, fromDate, toDate, OVERLAP_STATUSES];
+  let sql = `SELECT id FROM leave_requests
+      WHERE employee_id = $1
+        AND status = ANY($4::text[])
+        AND from_date <= $3::date
+        AND to_date >= $2::date`;
+  if (exceptId) {
+    params.push(exceptId);
+    sql += ` AND id <> $${params.length}`;
+  }
+  const { rows } = await client.query(`${sql} LIMIT 1`, params);
+  if (rows[0]) {
+    throw conflict(
+      'These dates overlap a leave request that is still open or already approved.',
+      'LEAVE_OVERLAP'
+    );
+  }
 }
 
 function releaseBalance(client, employeeId, leaveType, days) {
@@ -1182,6 +1221,8 @@ async function updateRequest(requestId, employeeId, patch) {
     if (row.status !== STATUS.PENDING && row.status !== STATUS.REJECTED) {
       throw conflict('This leave request can no longer be edited', 'ALREADY_DECIDED');
     }
+    await lockBalance(client, employeeId);
+    await assertNoOverlap(client, employeeId, fromDate, toDate, requestId);
     await retargetHold(client, {
       employeeId,
       held: row.balanceHeld,

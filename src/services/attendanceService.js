@@ -367,7 +367,7 @@ async function overview({ employeeId, from, to } = {}) {
   // Strikes: recompute + persist for the overview's primary month.
   // Half Day status uses every 3rd strike only — not every strike day.
   const primaryMonth = fromDate.slice(0, 7);
-  const storedStrike = await strikeService.recomputeForEmployeeMonth(employeeId, primaryMonth);
+  const storedStrike = await strikeService.storedOrRecompute(employeeId, primaryMonth);
   const storedStrikeItems = Array.isArray(storedStrike.fields.StrikeItems)
     ? storedStrike.fields.StrikeItems
     : [];

@@ -28,7 +28,7 @@ const workflow = {
     templateCredsSetupCompleted: true,
     instanceId: '3995614c53330b8235732b6439f4722022fa77b84f9cd17e44c49abe50c94c1f',
     description:
-      'Every minute triggers AIMS reminder job; dedicated webhook receives reminder POSTs and emails via Outlook. Set N8N_ATTENDANCE_REMINDER_WEBHOOK_URL to this webhook Production URL.',
+      'Every minute (Asia/Karachi) calls the AIMS reminder job. The job posts each due reminder to https://aidapt.app.n8n.cloud/webhook/aims-email, which sends it via Outlook. Set N8N_ATTENDANCE_REMINDER_WEBHOOK_URL to that URL.',
   },
   settings: {
     executionOrder: 'v1',
@@ -81,11 +81,14 @@ const workflow = {
       type: 'n8n-nodes-base.httpRequest',
       typeVersion: 4.2,
       position: [120, 80],
+      retryOnFail: true,
+      maxTries: 3,
+      waitBetweenTries: 5000,
     },
     {
       parameters: {
         httpMethod: 'POST',
-        path: 'aims-attendance-reminders',
+        path: 'aims-email',
         responseMode: 'onReceived',
         options: {},
       },
@@ -94,7 +97,7 @@ const workflow = {
       type: 'n8n-nodes-base.webhook',
       typeVersion: 2,
       position: [-200, 420],
-      webhookId: 'aims-attendance-reminders-webhook',
+      webhookId: 'aims-email-webhook',
     },
     {
       parameters: { jsCode: filterCode },
@@ -126,6 +129,9 @@ const workflow = {
       type: 'n8n-nodes-base.microsoftOutlook',
       typeVersion: 2,
       position: [680, 420],
+      retryOnFail: true,
+      maxTries: 3,
+      waitBetweenTries: 5000,
       webhookId: 'bb46f75e-ebca-42ff-acd4-c2070fa0ba46',
       credentials: {
         microsoftOutlookOAuth2Api: {

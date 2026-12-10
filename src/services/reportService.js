@@ -10,7 +10,7 @@ const EmployeeMonthlyStrike = require('../models/EmployeeMonthlyStrike');
 const { claimReport } = require('../models/AttendanceNotificationLog');
 const emailService = require('./emailService');
 const monthlyReportPdfService = require('./monthlyReportPdfService');
-const { query } = require('../config/db');
+const { query, withAdvisoryLock } = require('../config/db');
 const {
   todayPktDateStr,
   dateRangeInclusive,
@@ -20,7 +20,7 @@ const {
   dowForDateStr,
   round2,
 } = require('../utils/dateUtils');
-const { shiftLengthHours } = require('../utils/attendanceCalc');
+const { shiftLengthHours, halfDayDatesFromStrikeItems } = require('../utils/attendanceCalc');
 const { HALF_DAY_DAYS } = require('../utils/halfDayLeave');
 const { ROLES } = require('../middleware/auth');
 
@@ -107,9 +107,10 @@ function emptyLeaveMeta() {
  */
 async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
   const map = new Map();
+  const halfDayLeaveByEmployee = new Map();
   const metaByEmployee = new Map();
   if (!employeeIds || !employeeIds.length) {
-    return { leaveByEmployee: map, leaveMetaByEmployee: metaByEmployee };
+    return { leaveByEmployee: map, leaveMetaByEmployee: metaByEmployee, halfDayLeaveByEmployee };
   }
 
   const { rows } = await query(
@@ -136,8 +137,13 @@ async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
     const datesInPeriod = [];
     for (const d of dateRangeInclusive(leaveFrom, leaveTo)) {
       if (d >= from && d <= to) {
-        // A half day is not a leave day on the row: the other half is worked.
-        if (!halfDaySession) set.add(d);
+        // A half day is not a full leave day on the row: the other half is worked.
+        if (halfDaySession) {
+          if (!halfDayLeaveByEmployee.has(empId)) halfDayLeaveByEmployee.set(empId, new Set());
+          halfDayLeaveByEmployee.get(empId).add(d);
+        } else {
+          set.add(d);
+        }
         datesInPeriod.push(d);
       }
     }
@@ -159,7 +165,7 @@ async function loadApprovedLeaveByEmployee(employeeIds, from, to) {
       reason: lr.reason ? String(lr.reason) : null,
     });
   }
-  return { leaveByEmployee: map, leaveMetaByEmployee: metaByEmployee };
+  return { leaveByEmployee: map, leaveMetaByEmployee: metaByEmployee, halfDayLeaveByEmployee };
 }
 
 /** Batch leave balances: employeeId → { annual, sick, casual }. */
@@ -283,17 +289,24 @@ async function buildRows(employees, from, to, teamNameById = new Map(), leaveByE
     );
     leaveMap = loaded.leaveByEmployee;
   }
+  const punches = employees.length
+    ? await AttendancePunch.forEmployeesBetween(
+        employees.map((emp) => emp.id),
+        from,
+        to
+      )
+    : [];
+  const punchesByEmployee = new Map();
+  for (const p of punches) {
+    const eid = (p.fields.Employee || [])[0];
+    if (!eid) continue;
+    if (!punchesByEmployee.has(eid)) punchesByEmployee.set(eid, new Map());
+    punchesByEmployee.get(eid).set(String(p.fields.Date).slice(0, 10), p);
+  }
+
   const rows = [];
   for (const emp of employees) {
-    const punches = await AttendancePunch.query({
-      employeeId: emp.id,
-      from,
-      to,
-    });
-    const byDate = new Map();
-    for (const p of punches) {
-      byDate.set(String(p.fields.Date).slice(0, 10), p);
-    }
+    const byDate = punchesByEmployee.get(emp.id) || new Map();
     const teamIds = emp.fields.Team || [];
     const teamId = teamIds[0] || null;
     const names = teamIds.map((id) => teamNameById.get(id)).filter(Boolean);
@@ -497,11 +510,16 @@ function buildEmployeeMonthlyInsight(employee, empRows, opts) {
   const {
     holidaySet,
     leaveSet,
+    halfDayLeaveSet,
     shift,
     leaveMeta = emptyLeaveMeta(),
     leaveBalances = null,
     strikeInfo = null,
+    today = todayPktDateStr(),
   } = opts;
+  const strikeHalfDays = halfDayDatesFromStrikeItems(
+    strikeInfo && Array.isArray(strikeInfo.items) ? strikeInfo.items : []
+  );
   // Shift length only (for hours). Expected *days* use org Mon–Fri, not per-person leave.
   const shiftHours = shiftLengthHours(shift);
   const shiftMinutes = shiftHours == null ? null : Math.round(shiftHours * 60);
@@ -534,34 +552,69 @@ function buildEmployeeMonthlyInsight(employee, empRows, opts) {
   let noRecordDays = 0;
   const checkInTimes = [];
   const checkOutTimes = [];
-  /** Unique dates counted as "worked" (office + remote both qualify). */
-  const workedDayDates = new Set();
+  /** Date -> payable worked units. A full day is 1, a half day is 0.5. */
+  const workedUnitsByDate = new Map();
+  const addWorked = (date, units) => {
+    const prev = workedUnitsByDate.get(date) || 0;
+    if (units > prev) workedUnitsByDate.set(date, units);
+  };
+  const shortHours = (row) => {
+    if (!row.checkOutTime || shiftMinutes == null || row.workedMinutes == null) return false;
+    const minutes = Number(row.workedMinutes);
+    return minutes > 0 && minutes < shiftMinutes / 2;
+  };
+  let halfLeaveDays = 0;
 
   for (const row of empRows) {
     const status = row.status || '';
+    const onHalfLeave = Boolean(halfDayLeaveSet && halfDayLeaveSet.has(row.date));
     // Unapproved remote check-ins are Absent: keep the row for the record,
     // but do not let hours, lateness, or remote mode count as worked time.
-    const countsAsWork = status !== 'Absent';
+    const countsAsWork = status !== 'Absent' && !onHalfLeave;
     if (countsAsWork && row.workedMinutes != null) workedMinutes += Number(row.workedMinutes) || 0;
     if (countsAsWork && row.overtimeHours != null) overtimeHours += Number(row.overtimeHours) || 0;
-    if (countsAsWork && row.isLate) {
+    if ((countsAsWork || onHalfLeave) && row.isLate) {
       lateDays += 1;
       lateMinutes += Number(row.lateByMinutes) || 0;
     }
-    if (countsAsWork && row.mode === 'Office') onsiteDays += 1;
-    else if (countsAsWork && row.mode === 'Remote') remoteDays += 1;
+    if ((countsAsWork || (onHalfLeave && row.checkInTime)) && row.mode === 'Office') onsiteDays += 1;
+    else if ((countsAsWork || (onHalfLeave && row.checkInTime)) && row.mode === 'Remote') remoteDays += 1;
 
-    if (countsAsWork && row.checkInTime) checkInTimes.push(row.checkInTime);
-    if (countsAsWork && row.checkOutTime) checkOutTimes.push(row.checkOutTime);
+    if ((countsAsWork || onHalfLeave) && row.checkInTime) checkInTimes.push(row.checkInTime);
+    if ((countsAsWork || onHalfLeave) && row.checkOutTime) checkOutTimes.push(row.checkOutTime);
+
+    // Approved half-day leave: 0.5 paid leave, plus 0.5 worked if they checked in.
+    // No check-in on a past date is 0.5 absence, not a full unpaid day.
+    if (onHalfLeave) {
+      halfLeaveDays += 0.5;
+      if (row.checkInTime && status !== 'Absent') {
+        addWorked(row.date, 0.5);
+        halfDays += 1;
+        if (row.workedMinutes != null) workedMinutes += Number(row.workedMinutes) || 0;
+      } else if (row.date <= today) {
+        absentDays += 0.5;
+      }
+      continue;
+    }
 
     switch (status) {
       case 'Present':
-        presentDays += 1;
-        workedDayDates.add(row.date);
+      case 'Still checked in': {
+        const penalty =
+          strikeHalfDays.has(row.date) || (status === 'Present' && shortHours(row));
+        if (status === 'Still checked in') stillCheckedInDays += 1;
+        if (penalty) {
+          halfDays += 1;
+          addWorked(row.date, 0.5);
+        } else {
+          presentDays += 1;
+          addWorked(row.date, 1);
+        }
         break;
+      }
       case 'Half Day':
         halfDays += 1;
-        workedDayDates.add(row.date);
+        addWorked(row.date, 0.5);
         break;
       case 'Absent':
         absentDays += 1;
@@ -571,10 +624,6 @@ function buildEmployeeMonthlyInsight(employee, empRows, opts) {
         break;
       case 'Holiday':
         holidayDays += 1;
-        break;
-      case 'Still checked in':
-        stillCheckedInDays += 1;
-        workedDayDates.add(row.date);
         break;
       case 'No record':
         noRecordDays += 1;
@@ -586,22 +635,28 @@ function buildEmployeeMonthlyInsight(employee, empRows, opts) {
     // Approved office and remote days count as worked. Absent does not,
     // including a remote check-in that was never approved.
     if (countsAsWork && (row.mode === 'Office' || row.mode === 'Remote')) {
-      if (status !== 'On Leave' && status !== 'Holiday') {
-        workedDayDates.add(row.date);
+      if (status !== 'On Leave' && status !== 'Holiday' && !workedUnitsByDate.has(row.date)) {
+        const penalty = strikeHalfDays.has(row.date) || shortHours(row);
+        addWorked(row.date, penalty ? 0.5 : 1);
+        if (penalty) halfDays += 1;
       }
     }
   }
 
-  // Prefer leave meta day count when rows don't all mark "On Leave".
+  // Rows sometimes miss "On Leave" even though the request covers the date.
+  // Half-day leave is kept separate so this bump cannot drop the 0.5.
   if (leaveSet && leaveSet.size > leaveDays) {
     leaveDays = leaveSet.size;
   }
+  leaveDays += halfLeaveDays;
 
   const workedHours = round2(workedMinutes / 60);
   const varianceMinutes = expectedMinutes == null ? null : workedMinutes - expectedMinutes;
   const varianceHours = varianceMinutes == null ? null : round2(varianceMinutes / 60);
-  // Worked = unique days present in office or remote (remote counts as work).
-  const workedDays = workedDayDates.size;
+  // Worked units: a full day is 1, a half day (leave, late-strike, or short hours) is 0.5.
+  const workedDays = round2(
+    [...workedUnitsByDate.values()].reduce((sum, units) => sum + units, 0)
+  );
   const avgCheckInTime = averageHm(checkInTimes);
   const avgCheckOutTime = averageHm(checkOutTimes);
   const probation = probationFromEmployee(employee);
@@ -670,7 +725,15 @@ function buildEmployeeMonthlyInsight(employee, empRows, opts) {
 function buildMonthlyInsights(
   employees,
   rows,
-  { holidaySet, leaveByEmployee, shiftById, leaveMetaByEmployee, balanceByEmployee, strikeByEmployee }
+  {
+    holidaySet,
+    leaveByEmployee,
+    halfDayLeaveByEmployee,
+    shiftById,
+    leaveMetaByEmployee,
+    balanceByEmployee,
+    strikeByEmployee,
+  }
 ) {
   const rowsByEmp = new Map();
   for (const row of rows) {
@@ -683,10 +746,13 @@ function buildMonthlyInsights(
       const shiftId = (emp.fields.AssignedShift || [])[0] || null;
       const shift = shiftId ? shiftById.get(shiftId) || null : null;
       const leaveSet = leaveByEmployee.get(emp.id) || new Set();
+      const halfDayLeaveSet =
+        (halfDayLeaveByEmployee && halfDayLeaveByEmployee.get(emp.id)) || new Set();
       const empRows = rowsByEmp.get(emp.id) || [];
       return buildEmployeeMonthlyInsight(emp, empRows, {
         holidaySet,
         leaveSet,
+        halfDayLeaveSet,
         shift,
         leaveMeta: (leaveMetaByEmployee && leaveMetaByEmployee.get(emp.id)) || emptyLeaveMeta(),
         leaveBalances: (balanceByEmployee && balanceByEmployee.get(emp.id)) || null,
@@ -711,6 +777,14 @@ function buildMonthlyInsights(
  * @param {{from?: string, to?: string, date?: string, force?: boolean, teamIds?: string[]}} opts
  */
 async function sendAttendanceReports(period, opts = {}) {
+  const result = await withAdvisoryLock(41021003, () => sendAttendanceReportsUnlocked(period, opts));
+  if (result && result.skipped && !result.results) {
+    return { skipped: true, reason: result.reason, results: [], from: null, to: null };
+  }
+  return result;
+}
+
+async function sendAttendanceReportsUnlocked(period, opts = {}) {
   let from;
   let to;
   if (opts.from && opts.to) {
@@ -755,7 +829,8 @@ async function sendAttendanceReports(period, opts = {}) {
     ? await Employee.findByTeamIds(teamIds)
     : await Employee.selectWhere("status = 'Active'", [], 'ORDER BY name ASC');
   const scopeIds = scopeEmployees.map((e) => e.id);
-  const { leaveByEmployee, leaveMetaByEmployee } = await loadApprovedLeaveByEmployee(
+  const { leaveByEmployee, leaveMetaByEmployee, halfDayLeaveByEmployee } =
+    await loadApprovedLeaveByEmployee(
     scopeIds,
     from,
     to
@@ -780,6 +855,7 @@ async function sendAttendanceReports(period, opts = {}) {
     const baseInsights = buildMonthlyInsights(scopeEmployees, allRows, {
       holidaySet,
       leaveByEmployee,
+      halfDayLeaveByEmployee,
       shiftById,
       leaveMetaByEmployee,
       balanceByEmployee,
@@ -794,9 +870,8 @@ async function sendAttendanceReports(period, opts = {}) {
 
   for (const recipient of recipients) {
     const employees = await scopedEmployees(recipient, teamIds.length ? teamIds : null);
-    const rows = employees.length
-      ? await buildRows(employees, from, to, teamNameById, leaveByEmployee)
-      : [];
+    const allowed = new Set(employees.map((e) => e.id));
+    const rows = allRows.filter((row) => allowed.has(row.employeeId));
     let insights = null;
     if (includeInsights && employees.length) {
       // Prefer org-wide PDF-enriched insights; fall back to recompute if not in scope.
@@ -817,6 +892,7 @@ async function sendAttendanceReports(period, opts = {}) {
             buildMonthlyInsights(missing, rows, {
               holidaySet,
               leaveByEmployee,
+              halfDayLeaveByEmployee,
               shiftById,
               leaveMetaByEmployee,
               balanceByEmployee,
@@ -1098,11 +1174,8 @@ async function getMonthEndReports({ employeeIds, from, to } = {}) {
   ];
   const teamNameById = await loadTeamNameMap(teamIds);
   const ids = employees.map((e) => e.id);
-  const { leaveByEmployee, leaveMetaByEmployee } = await loadApprovedLeaveByEmployee(
-    ids,
-    from,
-    to
-  );
+  const { leaveByEmployee, leaveMetaByEmployee, halfDayLeaveByEmployee } =
+    await loadApprovedLeaveByEmployee(ids, from, to);
   const rows = await buildRows(employees, from, to, teamNameById, leaveByEmployee);
   const holidaySet = await Holiday.dateSet(from, to);
   const shiftById = await loadShiftById(employees);
@@ -1110,6 +1183,7 @@ async function getMonthEndReports({ employeeIds, from, to } = {}) {
   const insights = buildMonthlyInsights(employees, rows, {
     holidaySet,
     leaveByEmployee,
+    halfDayLeaveByEmployee,
     shiftById,
     leaveMetaByEmployee,
     balanceByEmployee,

@@ -50,6 +50,26 @@ LeaveRequest.halfDaySessionsFor = async function halfDaySessionsFor(employeeId, 
   return map;
 };
 
+/** employeeId -> session for everyone on half-day leave that date. */
+LeaveRequest.halfDaySessionsForEmployeesOnDate = async function halfDaySessionsForEmployeesOnDate(
+  employeeIds,
+  dateStr
+) {
+  if (!employeeIds || !employeeIds.length) return new Map();
+  const rows = await this.selectWhere(
+    `employee_id = ANY($1::uuid[]) AND half_day_session IS NOT NULL
+       AND ${COVERING_LEAVE_STATUS_SQL}
+       AND from_date <= $2 AND to_date >= $2`,
+    [employeeIds, dateStr]
+  );
+  const map = new Map();
+  for (const row of rows) {
+    const eid = (row.fields.Employee || [])[0];
+    if (eid) map.set(eid, row.fields.HalfDaySession);
+  }
+  return map;
+};
+
 /** Half day session on one date, or null when there is none. */
 LeaveRequest.halfDaySessionOn = async function halfDaySessionOn(employeeId, dateStr) {
   const map = await this.halfDaySessionsFor(employeeId, dateStr, dateStr);

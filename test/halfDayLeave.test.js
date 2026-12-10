@@ -126,8 +126,11 @@ describe('half day leave request', () => {
     created = null;
     db.withTransaction = async (fn) => fn({
       async query(sql) {
-        if (String(sql).includes('leave_balances')) return { rows: [{ bal: 10 }] };
-        if (String(sql).includes('FROM leave_requests')) {
+        const text = String(sql);
+        if (text.includes('leave_balances')) return { rows: [{ bal: 10, employee_id: EMP }] };
+        // Overlap check: this fixture has no other request on the dates.
+        if (text.includes('status = ANY')) return { rows: [] };
+        if (text.includes('FROM leave_requests')) {
           return {
             rows: [{
               status: 'Pending',

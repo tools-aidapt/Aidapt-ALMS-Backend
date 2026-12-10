@@ -96,7 +96,7 @@ async function getDashboard(userId) {
       : isManagerRole
         ? Employee.findDirectReports(userId)
         : Promise.resolve([]),
-    strikeService.recomputeForEmployeeMonth(userId, yearMonth),
+    strikeService.storedOrRecompute(userId, yearMonth),
     listBirthdaysOn(today),
   ]);
 

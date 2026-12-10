@@ -56,4 +56,47 @@ async function withTransaction(fn) {
   }
 }
 
-module.exports = { pool, query, withTransaction };
+/**
+ * Run `fn` only if this process wins the lock. A second web process or an n8n
+ * trigger that overlaps the in-process cron gets `{ skipped: true }` and does
+ * not double-send or double-checkout.
+ *
+ * The lock is transaction-scoped and held on a dedicated connection until `fn`
+ * finishes. A session lock does not survive Supabase's transaction pooler
+ * (port 6543): the server session is handed back between statements, so two
+ * callers can both "win". An open transaction pins that server session.
+ */
+async function withAdvisoryLock(key, fn) {
+  const client = await pool.connect();
+  let open = false;
+  try {
+    await client.query('BEGIN');
+    open = true;
+    const { rows } = await client.query(
+      'SELECT pg_try_advisory_xact_lock($1::bigint) AS locked',
+      [key]
+    );
+    if (!(rows[0] && rows[0].locked)) {
+      await client.query('ROLLBACK');
+      open = false;
+      return { skipped: true, reason: 'already_running' };
+    }
+    const result = await fn();
+    await client.query('COMMIT');
+    open = false;
+    return result;
+  } catch (err) {
+    if (open) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        /* connection is about to be released */
+      }
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { pool, query, withTransaction, withAdvisoryLock };

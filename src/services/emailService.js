@@ -33,8 +33,11 @@ async function dispatch(event, payload, opts = {}) {
   const body = { event, from: env.email.from, ...payload };
 
   if (!url) {
+    // The body can carry a reset code or an approval link. Log the event only.
     // eslint-disable-next-line no-console
-    console.log('[email:webhook-not-configured]', JSON.stringify(body));
+    console.log(
+      `[email:webhook-not-configured] event=${event} to=${payload.to || '-'}`
+    );
     return { delivered: false, reason: 'no webhook url configured — logged only' };
   }
 
@@ -480,7 +483,7 @@ function sendPasswordResetOtp({ email, name, otp, expiresMinutes = 10 }) {
 
 /**
  * Attendance check-in / check-out reminder at shift start or end.
- * Uses N8N_ATTENDANCE_REMINDER_WEBHOOK_URL when set (falls back to N8N_EMAIL_WEBHOOK_URL).
+ * Posts to N8N_ATTENDANCE_REMINDER_WEBHOOK_URL, or the aims-email webhook.
  * @param {{to, employeeName, type: 'checkin'|'checkout', date, shiftTime, checkInTime?}} args
  */
 function sendAttendanceReminder({ to, employeeName, type, date, shiftTime, checkInTime }) {

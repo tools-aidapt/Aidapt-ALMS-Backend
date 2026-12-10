@@ -35,6 +35,16 @@ AttendancePunch.forEmployeesOnDate = function forEmployeesOnDate(employeeIds, da
   return this.selectWhere('date = $1 AND employee_id = ANY($2)', [dateStr, employeeIds]);
 };
 
+/** Punches for many employees across a date range, one query. */
+AttendancePunch.forEmployeesBetween = function forEmployeesBetween(employeeIds, from, to) {
+  if (!employeeIds || !employeeIds.length) return Promise.resolve([]);
+  return this.selectWhere(
+    'employee_id = ANY($1::uuid[]) AND date >= $2 AND date <= $3',
+    [employeeIds, from, to],
+    'ORDER BY date ASC'
+  );
+};
+
 /** Filtered list for the attendance list endpoint. */
 AttendancePunch.query = function query({ employeeId, from, to, status } = {}) {
   const where = [];

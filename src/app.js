@@ -25,7 +25,21 @@ if (env.trustProxy) {
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
 app.use(helmet());
-app.use(cors());
+const webOrigins = new Set(
+  String(env.webOrigins || '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter(Boolean)
+);
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || webOrigins.has(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    credentials: true,
+  })
+);
 
 // Rate limit before body parsing so flooded requests are rejected cheaply.
 app.use(apiRateLimiter);

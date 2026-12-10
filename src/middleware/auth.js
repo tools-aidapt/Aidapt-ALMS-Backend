@@ -20,10 +20,50 @@ const { isLeadershipMember } = require('../utils/leadershipAccess');
  * Errors: 401 UNAUTHENTICATED (missing/invalid/expired token),
  *         403 NOT_PROVISIONED (valid Supabase user with no employees row).
  */
+function readCookie(req, name) {
+  const header = req.headers.cookie || '';
+  for (const part of header.split(';')) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    if (trimmed.slice(0, eq) !== name) continue;
+    try {
+      return decodeURIComponent(trimmed.slice(eq + 1));
+    } catch {
+      return trimmed.slice(eq + 1);
+    }
+  }
+  return null;
+}
+
+const SESSION_COOKIE = 'alms_session';
+
+function sessionCookieOptions(maxAge) {
+  const { isProduction } = require('../config/env');
+  const opts = {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? 'none' : 'lax',
+    path: '/',
+  };
+  if (maxAge != null) opts.maxAge = maxAge;
+  return opts;
+}
+
+function setSessionCookie(res, token) {
+  if (!token) return;
+  res.cookie(SESSION_COOKIE, token, sessionCookieOptions(60 * 60 * 1000));
+}
+
+function clearSessionCookie(res) {
+  res.clearCookie(SESSION_COOKIE, sessionCookieOptions());
+}
+
 async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
-  const [scheme, token] = header.split(' ');
-  if (scheme !== 'Bearer' || !token) {
+  const [scheme, headerToken] = header.split(' ');
+  const token = scheme === 'Bearer' && headerToken ? headerToken : readCookie(req, SESSION_COOKIE);
+  if (!token) {
     return next(unauthorized('Missing or malformed Authorization header', 'UNAUTHENTICATED'));
   }
 
@@ -34,16 +74,23 @@ async function authenticate(req, res, next) {
     return next(unauthorized('Invalid or expired token', 'UNAUTHENTICATED'));
   }
 
-  // Fast path: role travels in the token; still resolve Leadership membership
-  // so company-wide data access works without a custom JWT claim.
+  // The token can carry app_role, but a deactivated employee must lose access
+  // immediately. The employees row is the source for status, role, and name.
   if (payload.app_role) {
     try {
-      const isLeadership = await isLeadershipMember(payload.sub);
+      const employee = await Employee.get(payload.sub);
+      if (!employee) {
+        return next(forbidden('Your account is not set up. Contact your administrator.', 'NOT_PROVISIONED'));
+      }
+      if (employee.fields.Status === 'Inactive') {
+        return next(unauthorized('Account is inactive', 'ACCOUNT_INACTIVE'));
+      }
+      const isLeadership = await isLeadershipMember(employee.id);
       req.user = {
-        id: payload.sub,
-        email: payload.email || null,
-        role: payload.app_role,
-        name: (payload.user_metadata && payload.user_metadata.name) || null,
+        id: employee.id,
+        email: employee.fields.Email,
+        role: employee.fields.Role,
+        name: employee.fields.Name,
         isLeadership,
       };
       return next();
@@ -99,4 +146,11 @@ function requireRoleOrLeadership(...allowed) {
 
 const ROLES = { EMPLOYEE: 'Employee', MANAGER: 'Manager', HR_ADMIN: 'HR Admin' };
 
-module.exports = { authenticate, requireRole, requireRoleOrLeadership, ROLES };
+module.exports = {
+  authenticate,
+  requireRole,
+  requireRoleOrLeadership,
+  ROLES,
+  setSessionCookie,
+  clearSessionCookie,
+};

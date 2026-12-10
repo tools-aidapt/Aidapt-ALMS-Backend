@@ -89,7 +89,16 @@ async function recomputeForEmployeeMonth(employeeId, yearMonthOrDate) {
   });
 }
 
+/** Calendar and dashboard reads use the stored month. Recompute only when it is missing. */
+async function storedOrRecompute(employeeId, yearMonthOrDate) {
+  const yearMonth = yearMonthOf(yearMonthOrDate);
+  const stored = await EmployeeMonthlyStrike.findForEmployeeMonth(employeeId, yearMonth);
+  if (stored) return stored;
+  return recomputeForEmployeeMonth(employeeId, yearMonthOrDate);
+}
+
 module.exports = {
   yearMonthOf,
   recomputeForEmployeeMonth,
+  storedOrRecompute,
 };

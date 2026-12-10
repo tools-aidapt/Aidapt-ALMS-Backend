@@ -6,7 +6,7 @@ const remoteWorkService = require('../services/remoteWorkService');
 const { ROLES } = require('../middleware/auth');
 const { resolveEmployeeRecordScope } = require('../utils/employeeRecordScope');
 const { forbidden } = require('../middleware/errorHandler');
-const { wantsHtml, sendDecisionPage, outcomeFromStatus } = require('../utils/decisionPage');
+const { wantsHtml, sendDecisionPage, sendConfirmPage, outcomeFromStatus } = require('../utils/decisionPage');
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -87,8 +87,29 @@ const reject = asyncHandler(async (req, res) => {
   res.json({ data: request });
 });
 
-const decide = asyncHandler(async (req, res) => {
+const previewDecide = asyncHandler(async (req, res) => {
   const { token, action } = req.query;
+  if (wantsHtml(req)) {
+    sendConfirmPage(res, {
+      title: action === 'reject' ? 'Reject this remote work request?' : 'Approve this remote work request?',
+      message: 'Nothing is recorded until you confirm. Opening this link does not approve or reject it.',
+      actionLabel: action === 'reject' ? 'Confirm reject' : 'Confirm approve',
+      token,
+      action,
+      postPath: `/api/remote-work/requests/${req.params.id}/decide`,
+    });
+    return;
+  }
+  res.status(405).json({
+    error: {
+      code: 'CONFIRM_REQUIRED',
+      message: 'POST this URL with the token and action to record the decision.',
+    },
+  });
+});
+
+const decide = asyncHandler(async (req, res) => {
+  const { token, action } = req.body;
   const request = await remoteWorkService.decideByToken(req.params.id, token, action);
   if (wantsHtml(req)) {
     sendDecisionPage(res, 200, outcomeFromStatus(request.status));
@@ -106,6 +127,7 @@ module.exports = {
   remove,
   approve,
   reject,
+  previewDecide,
   decide,
   schemas,
 };

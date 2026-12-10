@@ -11,6 +11,11 @@ const router = express.Router();
 router.get(
   '/requests/:id/decide',
   validate(ctrl.schemas.decideQuery, 'query'),
+  ctrl.previewDecide
+);
+router.post(
+  '/requests/:id/decide',
+  validate(ctrl.schemas.decideQuery),
   ctrl.decide
 );
 

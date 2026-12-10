@@ -70,6 +70,17 @@ function parseHhMm(hhmm) {
   return h * 60 + min;
 }
 
+/**
+ * Minutes elapsed from targetHm ("HH:MM") to nowHm, wrapping past midnight.
+ * 0 means the clocks match. Null if either value is not HH:MM.
+ */
+function minutesSinceClock(nowHm, targetHm) {
+  const now = parseHhMm(nowHm);
+  const target = parseHhMm(targetHm);
+  if (now === null || target === null) return null;
+  return (now - target + 24 * 60) % (24 * 60);
+}
+
 /** Day-of-week label ('Mon'..'Sun') for a "YYYY-MM-DD" date string (PKT-agnostic). */
 function dowForDateStr(dateStr) {
   // Treat the date as noon UTC to avoid any offset edge landing on a prior day.
@@ -148,6 +159,7 @@ module.exports = {
   todayPktDateStr,
   pktMinutesOfDay,
   parseHhMm,
+  minutesSinceClock,
   dowForDateStr,
   dateRangeInclusive,
   hoursBetween,

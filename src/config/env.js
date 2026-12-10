@@ -57,10 +57,11 @@ const env = {
     passwordResetWebhookUrl:
       optional('N8N_PASSWORD_RESET_WEBHOOK_URL', '') ||
       optional('N8N_EMAIL_WEBHOOK_URL', ''),
-    // Dedicated webhook for check-in / check-out reminders; falls back to general.
+    // Check-in / check-out reminders. The leave-email webhook ignores
+    // attendance.reminder, so an empty dedicated URL must not fall back to it.
     attendanceReminderWebhookUrl:
       optional('N8N_ATTENDANCE_REMINDER_WEBHOOK_URL', '') ||
-      optional('N8N_EMAIL_WEBHOOK_URL', ''),
+      'https://aidapt.app.n8n.cloud/webhook/aims-email',
     // Who is told when an employee has a birthday. Comma-separated.
     birthdayNotifyEmails: optional(
       'BIRTHDAY_NOTIFY_EMAILS',
@@ -79,6 +80,12 @@ const env = {
   // Express "trust proxy" setting — needed for correct client IPs (rate limiting)
   // behind a proxy/load balancer. e.g. "1" (first hop) or "true". Empty = off.
   trustProxy: optional('TRUST_PROXY', ''),
+
+  // Browsers that may call the API with credentials. Comma-separated, no trailing slash.
+  webOrigins: optional(
+    'WEB_ORIGINS',
+    'http://localhost:5173,http://localhost:4173,https://alms.aidaptnow.com,https://www.alms.aidaptnow.com'
+  ),
 
   // Shared secret for the machine-triggered job endpoints (e.g. n8n / pg_cron
   // calling POST /api/jobs/mark-absent). Distinct from user auth. Empty = the

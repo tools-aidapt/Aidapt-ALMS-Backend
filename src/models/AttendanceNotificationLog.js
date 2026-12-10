@@ -35,4 +35,13 @@ async function claimReport({ recipientId, kind, forDate, periodKey }) {
   }
 }
 
-module.exports = { claimReminder, claimReport };
+/** Drop a claim so a failed send can be retried. */
+async function releaseReminder({ employeeId, kind, forDate }) {
+  await query(
+    `DELETE FROM attendance_notification_log
+     WHERE kind = $1 AND for_date = $2 AND employee_id = $3`,
+    [kind, forDate, employeeId]
+  );
+}
+
+module.exports = { claimReminder, claimReport, releaseReminder };
