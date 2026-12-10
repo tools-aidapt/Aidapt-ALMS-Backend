@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { Pool, types } = require('pg');
 const env = require('./env');
 
@@ -14,12 +16,20 @@ const env = require('./env');
 types.setTypeParser(1082, (v) => v);
 types.setTypeParser(1700, (v) => (v === null ? null : parseFloat(v)));
 
+function sslOptions() {
+  if (!env.db.sslRejectUnauthorized) return { rejectUnauthorized: false };
+  const caPath = path.join(__dirname, 'supabase-ca.crt');
+  if (fs.existsSync(caPath)) {
+    return { rejectUnauthorized: true, ca: fs.readFileSync(caPath) };
+  }
+  return { rejectUnauthorized: true };
+}
+
 const pool = new Pool({
   connectionString: env.db.connectionString,
-  // Supabase requires SSL; it presents a cert chain node doesn't bundle, so
-  // don't reject unauthorized (standard for Supabase direct connections).
-  ssl: { rejectUnauthorized: false },
-  max: 10,
+  ssl: sslOptions(),
+  // Today fires several requests at once, and each request runs several queries.
+  max: 20,
 });
 
 pool.on('error', (err) => {

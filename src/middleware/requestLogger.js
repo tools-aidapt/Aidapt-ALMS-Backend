@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const env = require('../config/env');
 
 /**
  * Structured request/response logger.
@@ -29,6 +30,18 @@ const SENSITIVE_KEYS = new Set(
     'bankname',
     'cnicfronturl',
     'cnicbackurl',
+    'phoneno',
+    'phone',
+    'emergencyphoneno',
+    'address',
+    'currentaddress',
+    'permanentaddress',
+    'dateofbirth',
+    'dob',
+    'medicalnotes',
+    'emergencycontacts',
+    'education',
+    'experience',
   ].map((k) => k.toLowerCase())
 );
 
@@ -85,7 +98,8 @@ function requestLogger(req, res, next) {
       url: pathOnly(req.originalUrl),
       ip: req.ip,
       query: hasBody(req.query) ? redact(req.query) : undefined,
-      body: hasBody(req.body) ? forLog(req.body) : undefined,
+      // Full bodies stay in local debugging. Production logs the line, not the payload.
+      body: env.isProduction ? undefined : hasBody(req.body) ? forLog(req.body) : undefined,
     })
   );
 
@@ -107,7 +121,11 @@ function requestLogger(req, res, next) {
         url: pathOnly(req.originalUrl),
         status: res.statusCode,
         durationMs: Date.now() - start,
-        body: isFinanceResponse(req.originalUrl) ? '[REDACTED]' : forLog(res.locals.__responseBody),
+        body: env.isProduction
+          ? undefined
+          : isFinanceResponse(req.originalUrl)
+            ? '[REDACTED]'
+            : forLog(res.locals.__responseBody),
       })
     );
   });

@@ -33,6 +33,9 @@ const env = {
 
   db: {
     connectionString: required('DATABASE_URL'),
+    // Set DATABASE_SSL_REJECT_UNAUTHORIZED=false only if a proxy presents a
+    // certificate this process cannot verify. The default checks the Supabase CA.
+    sslRejectUnauthorized: optional('DATABASE_SSL_REJECT_UNAUTHORIZED', 'true') !== 'false',
   },
 
   supabase: {
@@ -43,6 +46,9 @@ const env = {
     // from SUPABASE_URL — so no shared secret is required. Kept optional for
     // legacy HS256 projects.
     jwtSecret: optional('SUPABASE_JWT_SECRET', ''),
+    // Private bucket. Created on first upload when the service role can.
+    // Files stay in the database when storage is unreachable.
+    storageBucket: optional('SUPABASE_STORAGE_BUCKET', 'employee-uploads'),
   },
 
   geofence: {

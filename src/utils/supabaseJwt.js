@@ -16,6 +16,9 @@ const env = require('../config/env');
 
 const JWKS_URL = `${env.supabase.url}/auth/v1/.well-known/jwks.json`;
 const REFRESH_COOLDOWN_MS = 60 * 1000;
+// The header's alg is attacker-controlled. Only the asymmetric algorithms
+// Supabase publishes in JWKS are accepted.
+const ALLOWED_ALGS = new Set(['ES256', 'RS256']);
 
 let keyCache = new Map(); // kid -> crypto.KeyObject
 let lastFetch = 0;
@@ -49,11 +52,13 @@ async function verifySupabaseToken(token) {
   if (!decoded || !decoded.header) throw new Error('malformed token');
 
   const { kid, alg } = decoded.header;
+  if (!ALLOWED_ALGS.has(alg)) throw new Error('unsupported algorithm');
+
   const key = await getKey(kid);
   if (!key) throw new Error('unknown signing key');
 
   return jwt.verify(token, key, {
-    algorithms: [alg || 'ES256'],
+    algorithms: ['ES256', 'RS256'],
     issuer: `${env.supabase.url}/auth/v1`,
     audience: 'authenticated',
   });

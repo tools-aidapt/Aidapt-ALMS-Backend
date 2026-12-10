@@ -15,6 +15,7 @@ const {
   attachPrivateProfileFields,
 } = require('../utils/employeeProfileFields');
 const { hasCompanyWideDataAccess } = require('../utils/leadershipAccess');
+const { invalidateCaller } = require('../services/callerCache');
 const uploadService = require('../services/uploadService');
 
 const ROLE_VALUES = ['Employee', 'Manager', 'HR Admin'];
@@ -189,6 +190,7 @@ const create = asyncHandler(async (req, res) => {
       console.error('[employee] invite email failed:', err.message);
     }
 
+    invalidateCaller(userId);
     res.status(201).json({ data: serialize(rec, req.user) });
   } catch (err) {
     await authService.deleteAuthUser(userId);
@@ -224,6 +226,7 @@ const update = asyncHandler(async (req, res) => {
   } else if (body.teamId !== undefined) {
     await Employee.setTeamIds(rec.id, body.teamId ? [body.teamId] : []);
   }
+  invalidateCaller(rec.id);
   const withTeams = await Employee.get(rec.id);
   await Promise.all([
     uploadService.reassignUploadOwnerFromUrl(body.cnicFrontUrl, rec.id),
@@ -246,6 +249,7 @@ const updateSelf = asyncHandler(async (req, res) => {
   applyProfileBodyToFields(body, fields);
 
   const updated = await Employee.update(rec.id, fields);
+  invalidateCaller(rec.id);
   await Promise.all([
     uploadService.reassignUploadOwnerFromUrl(body.cnicFrontUrl, rec.id),
     uploadService.reassignUploadOwnerFromUrl(body.cnicBackUrl, rec.id),
@@ -267,6 +271,7 @@ const setStatus = asyncHandler(async (req, res) => {
   }
 
   const updated = await Employee.update(rec.id, { Status: status });
+  invalidateCaller(rec.id);
   res.json({ data: serialize(updated, req.user) });
 });
 
@@ -278,6 +283,7 @@ const remove = asyncHandler(async (req, res) => {
     throw badRequest('You cannot deactivate your own account', 'CANNOT_SELF_DEACTIVATE');
   }
   const updated = await Employee.update(rec.id, { Status: 'Inactive' });
+  invalidateCaller(rec.id);
   res.json({ data: serialize(updated, req.user) });
 });
 

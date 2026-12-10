@@ -1,6 +1,8 @@
 'use strict';
 
 const { query } = require('../config/db');
+const env = require('../config/env');
+const { admin } = require('../config/supabase');
 
 const PURPOSES = new Set(['photo', 'cnic_front', 'cnic_back', 'sick_leave_evidence']);
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -9,23 +11,109 @@ const EVIDENCE_TYPES = new Set([...ALLOWED_TYPES, 'application/pdf']);
 const ACCEPTED_UPLOAD_TYPES = EVIDENCE_TYPES;
 const MAX_BYTES = 8 * 1024 * 1024; // 8 MB
 
-async function create({ employeeId, purpose, contentType, data }) {
+const META_COLUMNS = 'id, employee_id, purpose, content_type, byte_size, created_at';
+let storageReady = null;
+
+async function insertBytes({ employeeId, purpose, contentType, data }) {
   const { rows } = await query(
     `INSERT INTO employee_uploads (employee_id, purpose, content_type, byte_size, data)
      VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, employee_id, purpose, content_type, byte_size, created_at`,
+     RETURNING ${META_COLUMNS}`,
     [employeeId, purpose, contentType, data.length, data]
   );
   return rows[0];
 }
 
+/**
+ * Put the bytes in the private bucket. Returns the object path, or null when
+ * storage is not available so the caller keeps the file in the database.
+ * The bucket is created once, private, if the service role is allowed to.
+ */
+async function storeObject({ employeeId, purpose, contentType, data }) {
+  const bucket = env.supabase.storageBucket;
+  if (!bucket || storageReady === false) return null;
+  const objectPath = `${employeeId}/${purpose}/${require('crypto').randomUUID()}`;
+  const upload = () =>
+    admin.storage.from(bucket).upload(objectPath, data, { contentType, upsert: false });
+  try {
+    let { error } = await upload();
+    if (error && /bucket/i.test(error.message || '') && /not found/i.test(error.message || '')) {
+      const created = await admin.storage.createBucket(bucket, {
+        public: false,
+        fileSizeLimit: MAX_BYTES,
+      });
+      if (created.error && !/already exists/i.test(created.error.message || '')) throw created.error;
+      ({ error } = await upload());
+    }
+    if (error) throw error;
+    storageReady = true;
+    return objectPath;
+  } catch (err) {
+    storageReady = false;
+    // eslint-disable-next-line no-console
+    console.warn(
+      '[uploads] object storage unavailable, keeping files in the database:',
+      err.message || err
+    );
+    return null;
+  }
+}
+
+async function create({ employeeId, purpose, contentType, data }) {
+  const storagePath = await storeObject({ employeeId, purpose, contentType, data });
+  if (storagePath) {
+    try {
+      const { rows } = await query(
+        `INSERT INTO employee_uploads (employee_id, purpose, content_type, byte_size, storage_path)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING ${META_COLUMNS}, storage_path`,
+        [employeeId, purpose, contentType, data.length, storagePath]
+      );
+      return rows[0];
+    } catch (err) {
+      if (err && (err.code === '42703' || err.code === '23502')) {
+        try {
+          await admin.storage.from(env.supabase.storageBucket).remove([storagePath]);
+        } catch {
+          /* the database row was not written; a leftover object expires unused */
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+  return insertBytes({ employeeId, purpose, contentType, data });
+}
+
+/** Metadata only. The bytea column stays out of this read. */
 async function getById(id) {
+  try {
+    const { rows } = await query(
+      `SELECT ${META_COLUMNS}, storage_path FROM employee_uploads WHERE id = $1`,
+      [id]
+    );
+    return rows[0] || null;
+  } catch (err) {
+    if (!err || err.code !== '42703') throw err;
+    const { rows } = await query(`SELECT ${META_COLUMNS} FROM employee_uploads WHERE id = $1`, [id]);
+    return rows[0] || null;
+  }
+}
+
+async function getBytes(id) {
   const { rows } = await query(
-    `SELECT id, employee_id, purpose, content_type, byte_size, data, created_at
-     FROM employee_uploads WHERE id = $1`,
+    `SELECT data, byte_size, content_type FROM employee_uploads WHERE id = $1`,
     [id]
   );
   return rows[0] || null;
+}
+
+async function signedUrl(storagePath) {
+  const bucket = env.supabase.storageBucket;
+  if (!bucket || !storagePath) return null;
+  const { data, error } = await admin.storage.from(bucket).createSignedUrl(storagePath, 60);
+  if (error || !data || !data.signedUrl) return null;
+  return data.signedUrl;
 }
 
 /**
@@ -109,6 +197,8 @@ module.exports = {
   MAX_BYTES,
   create,
   getById,
+  getBytes,
+  signedUrl,
   reassignUploadOwnerFromUrl,
   canAccessUpload,
   isEvidenceReviewer,

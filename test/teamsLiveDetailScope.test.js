@@ -89,8 +89,34 @@ describe('enrichMembers live-detail redaction', () => {
 describe('GET /api/teams live detail scoping', () => {
   let origList;
   let origFindMembers;
+  let origLoadDirectory;
   let origGet;
   let origListTeamIds;
+
+  function directoryMember(id, name) {
+    return {
+      id,
+      name,
+      photoUrl: null,
+      role: 'Employee',
+      employmentStatus: 'Full-time',
+      dateOfJoining: null,
+      shiftName: null,
+      annual: 0,
+      sick: 0,
+      casual: 0,
+      checkInTime: null,
+      checkOutTime: null,
+      mode: null,
+      isLate: false,
+      lateByMinutes: 0,
+      workedMinutes: null,
+      workedHours: null,
+      punchStatus: null,
+      leaveType: null,
+      halfDaySession: null,
+    };
+  }
 
   function mockRes() {
     const res = {
@@ -122,6 +148,7 @@ describe('GET /api/teams live detail scoping', () => {
   beforeEach(() => {
     origList = Team.list;
     origFindMembers = Team.findMembers;
+    origLoadDirectory = Team.loadDirectory;
     origGet = Employee.get;
     origListTeamIds = Employee.listTeamIds;
 
@@ -143,11 +170,29 @@ describe('GET /api/teams live detail scoping', () => {
         },
       },
     ];
+
+    Team.loadDirectory = async () => [
+      {
+        id: TEAM_A,
+        name: 'Alpha',
+        leadId: LEAD,
+        createdAt: null,
+        members: [directoryMember(EMP, 'Alpha Member')],
+      },
+      {
+        id: TEAM_B,
+        name: 'Beta',
+        leadId: OTHER,
+        createdAt: null,
+        members: [directoryMember(OTHER, 'Beta Member')],
+      },
+    ];
   });
 
   afterEach(() => {
     Team.list = origList;
     Team.findMembers = origFindMembers;
+    Team.loadDirectory = origLoadDirectory;
     Employee.get = origGet;
     Employee.listTeamIds = origListTeamIds;
   });

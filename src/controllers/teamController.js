@@ -9,6 +9,7 @@ const Shift = require('../models/Shift');
 const LeaveBalance = require('../models/LeaveBalance');
 const AttendancePunch = require('../models/AttendancePunch');
 const { hasCompanyWideDataAccess } = require('../utils/leadershipAccess');
+const { invalidateAllCallers } = require('../services/callerCache');
 const { todayPktDateStr, pktTimeLabel } = require('../utils/dateUtils');
 const { notFound, conflict, badRequest } = require('../middleware/errorHandler');
 
@@ -194,6 +195,58 @@ async function resolveCallerTeamIds(caller) {
   return Employee.listTeamIds(caller.id);
 }
 
+function memberFromRow(raw, includeLiveDetail) {
+  const base = {
+    id: raw.id,
+    name: raw.name,
+    photoUrl: raw.photoUrl || null,
+    role: raw.role,
+    employmentStatus: raw.employmentStatus || 'Full-time',
+    dateOfJoining: raw.dateOfJoining || null,
+    shift: raw.shiftName ? { name: raw.shiftName } : null,
+  };
+  if (!includeLiveDetail) {
+    return {
+      ...base,
+      balances: null,
+      onLeave: null,
+      leaveType: null,
+      halfDaySession: null,
+      todayPunch: null,
+    };
+  }
+  const hasPunch = raw.punchStatus != null || raw.checkInTime != null || raw.mode != null;
+  const punch = hasPunch
+    ? {
+        fields: {
+          CheckInTime: raw.checkInTime,
+          CheckOutTime: raw.checkOutTime,
+          Mode: raw.mode,
+          IsLate: raw.isLate,
+          LateByMinutes: raw.lateByMinutes,
+          WorkedMinutes: raw.workedMinutes,
+          WorkedHours: raw.workedHours,
+          Status: raw.punchStatus,
+        },
+      }
+    : null;
+  const leaveType = raw.leaveType || null;
+  const onLeave = Boolean(leaveType || (punch && punch.fields.Status === 'On Leave'));
+  const halfDaySession = onLeave ? null : raw.halfDaySession || null;
+  return {
+    ...base,
+    balances: {
+      annual: Number(raw.annual || 0),
+      sick: Number(raw.sick || 0),
+      casual: Number(raw.casual || 0),
+    },
+    onLeave,
+    leaveType: onLeave ? leaveType : null,
+    halfDaySession,
+    todayPunch: mapTodayPunch(punch),
+  };
+}
+
 async function teamWithMembers(rec, caller, callerTeamIds) {
   const includeLiveDetail = canSeeTeamLiveDetail(caller, rec, callerTeamIds);
   const members = await Team.findMembers(rec.id);
@@ -201,11 +254,39 @@ async function teamWithMembers(rec, caller, callerTeamIds) {
   return serializeTeam(rec, enriched);
 }
 
-const list = asyncHandler(async (req, res) => {
+async function listLegacy(req) {
   const callerTeamIds = await resolveCallerTeamIds(req.user);
   const rows = await Team.list({ sort: [{ field: 'Name', direction: 'asc' }] });
-  const data = await Promise.all(rows.map((r) => teamWithMembers(r, req.user, callerTeamIds)));
-  res.json({ data });
+  return Promise.all(rows.map((r) => teamWithMembers(r, req.user, callerTeamIds)));
+}
+
+const list = asyncHandler(async (req, res) => {
+  const callerTeamIds = await resolveCallerTeamIds(req.user);
+  try {
+    const rows = await Team.loadDirectory(todayPktDateStr());
+    const data = rows.map((row) => {
+      const rec = {
+        id: row.id,
+        fields: {
+          Name: row.name,
+          Lead: row.leadId ? [row.leadId] : [],
+          CreatedAt: row.createdAt,
+        },
+        createdTime: row.createdAt,
+      };
+      const includeLiveDetail = canSeeTeamLiveDetail(req.user, rec, callerTeamIds);
+      return serializeTeam(
+        rec,
+        (row.members || []).map((member) => memberFromRow(member, includeLiveDetail))
+      );
+    });
+    res.json({ data });
+  } catch (err) {
+    // Join table or a newer column is not migrated yet. The per-team walk
+    // still answers, it is just slower.
+    if (!err || (err.code !== '42P01' && err.code !== '42703')) throw err;
+    res.json({ data: await listLegacy(req) });
+  }
 });
 
 const getOne = asyncHandler(async (req, res) => {
@@ -223,6 +304,7 @@ const create = asyncHandler(async (req, res) => {
   }
   try {
     const rec = await Team.create(toFields(body));
+    invalidateAllCallers();
     const callerTeamIds = await resolveCallerTeamIds(req.user);
     res.status(201).json({ data: await teamWithMembers(rec, req.user, callerTeamIds) });
   } catch (err) {
@@ -240,6 +322,7 @@ const update = asyncHandler(async (req, res) => {
   }
   try {
     const updated = await Team.update(rec.id, toFields(req.body));
+    invalidateAllCallers();
     const callerTeamIds = await resolveCallerTeamIds(req.user);
     res.json({ data: await teamWithMembers(updated, req.user, callerTeamIds) });
   } catch (err) {
@@ -252,6 +335,7 @@ const remove = asyncHandler(async (req, res) => {
   const rec = await Team.get(req.params.id);
   if (!rec) throw notFound('Team not found');
   await Team.remove(rec.id);
+  invalidateAllCallers();
   res.json({ data: { id: rec.id, deleted: true } });
 });
 
@@ -265,4 +349,5 @@ module.exports = {
   serialize: serializeTeam,
   canSeeTeamLiveDetail,
   enrichMembers,
+  memberFromRow,
 };

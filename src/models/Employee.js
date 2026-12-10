@@ -210,6 +210,14 @@ Employee.findByEmail = async function findByEmail(email) {
   return rows[0] || null;
 };
 
+/** Active headcount. Used by the dashboard so HR does not download every row. */
+Employee.countActive = async function countActive() {
+  const { rows } = await query(
+    `SELECT count(*)::int AS n FROM employees WHERE status = 'Active'`
+  );
+  return rows[0] ? Number(rows[0].n) : 0;
+};
+
 /** Active direct reports of a manager, by manager id. */
 Employee.findDirectReports = function findDirectReports(managerId) {
   return this.selectWhere("manager_id = $1 AND status = 'Active'", [managerId], 'ORDER BY name ASC');

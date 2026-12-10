@@ -26,6 +26,16 @@ const genOtp = () => String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
 /** Find a Supabase auth user by email (case-insensitive), or null. */
 async function findAuthUserByEmail(email) {
   const target = String(email).trim().toLowerCase();
+  try {
+    const { rows } = await query(
+      `SELECT id, email FROM auth.users WHERE lower(email) = $1 LIMIT 1`,
+      [target]
+    );
+    return rows[0] ? { id: rows[0].id, email: rows[0].email } : null;
+  } catch (err) {
+    // The database role cannot see auth.users. Fall back to the admin API.
+    if (!err || (err.code !== '42501' && err.code !== '42P01' && err.code !== '3F000')) throw err;
+  }
   for (let page = 1; page <= 50; page++) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
     if (error) throw conflict(error.message, 'AUTH_LOOKUP_FAILED');

@@ -4,18 +4,17 @@ const Employee = require('../models/Employee');
 const { verifySupabaseToken } = require('../utils/supabaseJwt');
 const { unauthorized, forbidden } = require('./errorHandler');
 const { isLeadershipMember } = require('../utils/leadershipAccess');
+const { rememberCaller } = require('../services/callerCache');
 
 /**
  * Verify the Supabase access token (asymmetric ES256/RS256 against the project
  * JWKS; issuer/audience/exp enforced in verifySupabaseToken) and attach the
  * caller to req.user = { id, email, role, name }.
  *
- * Role source:
- *  - Fast path: if the token carries an `app_role` claim (set by the Supabase
- *    Custom Access Token hook), trust it and skip the DB lookup.
- *  - Fallback: look the employee up by the token's `sub`. This also enforces
- *    provisioning (403 NOT_PROVISIONED if there's no employees row) and active
- *    status. Runs when the hook isn't enabled or the claim is absent.
+ * The employees row is the source for status, role, and name, including when
+ * the token carries an app_role claim. A matching active caller is remembered
+ * for a minute (see callerCache) so a screen's parallel requests share one
+ * lookup. Inactive and unknown accounts are never remembered.
  *
  * Errors: 401 UNAUTHENTICATED (missing/invalid/expired token),
  *         403 NOT_PROVISIONED (valid Supabase user with no employees row).
@@ -59,10 +58,27 @@ function clearSessionCookie(res) {
   res.clearCookie(SESSION_COOKIE, sessionCookieOptions());
 }
 
-async function authenticate(req, res, next) {
+function bearerToken(req) {
   const header = req.headers.authorization || '';
   const [scheme, headerToken] = header.split(' ');
-  const token = scheme === 'Bearer' && headerToken ? headerToken : readCookie(req, SESSION_COOKIE);
+  return scheme === 'Bearer' && headerToken ? headerToken : null;
+}
+
+/**
+ * Cookie-only authentication is limited to safe reads. A SameSite=None session
+ * cookie is sent on a cross-site form POST, and a file upload is that kind of
+ * request. JSON calls are preflighted; writes must also present the bearer
+ * token the app already sends, which a foreign page cannot attach.
+ */
+async function authenticate(req, res, next) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const safe = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  const bearer = bearerToken(req);
+  const cookieToken = readCookie(req, SESSION_COOKIE);
+  if (!safe && !bearer && cookieToken) {
+    return next(unauthorized('Sign-in token required for this request', 'UNAUTHENTICATED'));
+  }
+  const token = bearer || (safe ? cookieToken : null);
   if (!token) {
     return next(unauthorized('Missing or malformed Authorization header', 'UNAUTHENTICATED'));
   }
@@ -74,51 +90,56 @@ async function authenticate(req, res, next) {
     return next(unauthorized('Invalid or expired token', 'UNAUTHENTICATED'));
   }
 
-  // The token can carry app_role, but a deactivated employee must lose access
-  // immediately. The employees row is the source for status, role, and name.
-  if (payload.app_role) {
-    try {
+  try {
+    const loaded = await rememberCaller(payload.sub, async () => {
       const employee = await Employee.get(payload.sub);
-      if (!employee) {
-        return next(forbidden('Your account is not set up. Contact your administrator.', 'NOT_PROVISIONED'));
-      }
-      if (employee.fields.Status === 'Inactive') {
-        return next(unauthorized('Account is inactive', 'ACCOUNT_INACTIVE'));
-      }
+      if (!employee) return { skipCache: true, missing: true };
+      // Do not cache a deactivated row: the next request must see the database
+      // again until a write invalidates a previously active entry.
+      if (employee.fields.Status === 'Inactive') return { skipCache: true, inactive: true };
       const isLeadership = await isLeadershipMember(employee.id);
-      req.user = {
+      return {
         id: employee.id,
         email: employee.fields.Email,
         role: employee.fields.Role,
         name: employee.fields.Name,
         isLeadership,
+        employee,
       };
-      return next();
-    } catch (err) {
-      return next(err);
-    }
-  }
-
-  try {
-    const employee = await Employee.get(payload.sub);
-    if (!employee) {
+    });
+    if (loaded.missing) {
       return next(forbidden('Your account is not set up. Contact your administrator.', 'NOT_PROVISIONED'));
     }
-    if (employee.fields.Status === 'Inactive') {
+    if (loaded.inactive) {
       return next(unauthorized('Account is inactive', 'ACCOUNT_INACTIVE'));
     }
-    const isLeadership = await isLeadershipMember(employee.id);
     req.user = {
-      id: employee.id,
-      email: employee.fields.Email,
-      role: employee.fields.Role,
-      name: employee.fields.Name,
-      isLeadership,
+      id: loaded.id,
+      email: loaded.email,
+      role: loaded.role,
+      name: loaded.name,
+      isLeadership: loaded.isLeadership,
     };
     return next();
   } catch (err) {
     return next(err);
   }
+}
+
+/**
+ * Attach req.user when a bearer token or session cookie is present, and
+ * continue without a user when it is absent or the cookie is stale. A bad
+ * bearer token still fails the request. Used by file serving, where profile
+ * photos are reachable without a session and CNIC scans are not.
+ */
+function authenticateOptional(req, res, next) {
+  const bearer = bearerToken(req);
+  const cookieToken = readCookie(req, SESSION_COOKIE);
+  if (!bearer && !cookieToken) return next();
+  return authenticate(req, res, (err) => {
+    if (err && !bearer) return next();
+    return next(err);
+  });
 }
 
 /** Role guard factory. Must run after authenticate(). */
@@ -148,6 +169,7 @@ const ROLES = { EMPLOYEE: 'Employee', MANAGER: 'Manager', HR_ADMIN: 'HR Admin' }
 
 module.exports = {
   authenticate,
+  authenticateOptional,
   requireRole,
   requireRoleOrLeadership,
   ROLES,

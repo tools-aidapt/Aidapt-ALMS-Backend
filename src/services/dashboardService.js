@@ -9,6 +9,18 @@ const { notFound } = require('../middleware/errorHandler');
 const { ROLES } = require('../middleware/auth');
 const { isLeadershipMember } = require('../utils/leadershipAccess');
 const { listBirthdaysOn } = require('./birthdayService');
+const { peekCaller } = require('./callerCache');
+
+/**
+ * Who Today's "your team" list is.
+ * Direct reports only. Company-wide roles also get a headcount, not the
+ * whole directory — that roster lives on the Team page.
+ */
+function rosterPlan(role, isLeadership) {
+  const companyWide = role === ROLES.HR_ADMIN || Boolean(isLeadership);
+  const includeDirectReports = role === ROLES.MANAGER || companyWide;
+  return { companyWide, includeDirectReports };
+}
 
 /** Shape today's punch for the dashboard (or null if not checked in). */
 function mapTodayPunch(punch) {
@@ -73,32 +85,34 @@ function mapMonthlyLateInfo(storedStrike, yearMonth) {
  * leave balances, today's punch, current-month late/strike counts, and
  * (for people-managers) direct reports with their current status.
  */
-async function getDashboard(userId) {
-  const employee = await Employee.get(userId);
+async function getDashboard(userId, caller) {
+  const cached = peekCaller(userId);
+  const employee =
+    cached && cached.employee && cached.employee.id === userId
+      ? cached.employee
+      : await Employee.get(userId);
   if (!employee) throw notFound('User not found');
 
   const today = todayPktDateStr();
   const yearMonth = today.slice(0, 7);
   const role = employee.fields.Role;
   const managerId = (employee.fields.Manager || [])[0] || null;
-  const leadership = await isLeadershipMember(userId);
-  const companyWide = role === ROLES.HR_ADMIN || leadership;
-  const isManagerRole = role === ROLES.MANAGER || role === ROLES.HR_ADMIN || leadership;
+  const leadership =
+    caller && typeof caller.isLeadership === 'boolean'
+      ? caller.isLeadership
+      : await isLeadershipMember(userId);
+  const plan = rosterPlan(role, leadership);
 
-  const [manager, balance, todayPunch, reports, monthlyStrike, birthdaysToday] = await Promise.all([
-    managerId ? Employee.get(managerId) : Promise.resolve(null),
-    LeaveBalance.findForEmployee(userId),
-    AttendancePunch.findForEmployeeOnDate(userId, today),
-    companyWide
-      ? Employee.list({ sort: [{ field: 'Name', direction: 'asc' }] }).then((rows) =>
-          rows.filter((r) => r.id !== userId)
-        )
-      : isManagerRole
-        ? Employee.findDirectReports(userId)
-        : Promise.resolve([]),
-    strikeService.storedOrRecompute(userId, yearMonth),
-    listBirthdaysOn(today),
-  ]);
+  const [manager, balance, todayPunch, reports, companyHeadcount, monthlyStrike, birthdaysToday] =
+    await Promise.all([
+      managerId ? Employee.get(managerId) : Promise.resolve(null),
+      LeaveBalance.findForEmployee(userId),
+      AttendancePunch.findForEmployeeOnDate(userId, today),
+      plan.includeDirectReports ? Employee.findDirectReports(userId) : Promise.resolve([]),
+      plan.companyWide ? Employee.countActive() : Promise.resolve(null),
+      strikeService.storedOrRecompute(userId, yearMonth),
+      listBirthdaysOn(today),
+    ]);
 
   // Batch-load reportee punches so status is one query, not one-per-report.
   const punchByEmployee = new Map();
@@ -131,8 +145,9 @@ async function getDashboard(userId) {
       photoUrl: r.fields.PhotoUrl || null,
       status: reporteeStatus(punchByEmployee.get(r.id) || null),
     })),
+    companyHeadcount,
     birthdaysToday,
   };
 }
 
-module.exports = { getDashboard };
+module.exports = { getDashboard, rosterPlan };

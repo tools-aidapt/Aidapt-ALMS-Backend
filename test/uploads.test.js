@@ -220,6 +220,23 @@ describe('POST /api/uploads controller validation', () => {
     );
   });
 
+  test('rejects a photo whose bytes are not an image, even with an image type', async () => {
+    await expectStatus(
+      () =>
+        invoke(uploadCtrl.create, {
+          user: { id: EMP, role: ROLES.EMPLOYEE },
+          body: { purpose: 'photo' },
+          file: {
+            mimetype: 'image/jpeg',
+            size: 18,
+            buffer: Buffer.from('<html>not an image'),
+          },
+        }),
+      400,
+      'INVALID_FILE_TYPE'
+    );
+  });
+
   test('returns data.url envelope on success', async () => {
     const res = await invoke(uploadCtrl.create, {
       user: { id: EMP, role: ROLES.EMPLOYEE },

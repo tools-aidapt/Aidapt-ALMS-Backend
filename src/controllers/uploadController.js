@@ -67,19 +67,20 @@ const create = asyncHandler(async (req, res) => {
   }
   const purpose = purposeResult.data;
 
-  let contentType = req.file.mimetype;
-  if (purpose === EVIDENCE_PURPOSE) {
-    const sniffed = sniffContentType(req.file.buffer);
-    if (!sniffed || !uploadService.EVIDENCE_TYPES.has(sniffed)) {
-      throw badRequest(
-        "A doctor's prescription must be a JPEG, PNG, WEBP, or PDF file",
-        'INVALID_FILE_TYPE'
-      );
-    }
-    contentType = sniffed;
-  } else if (!uploadService.ALLOWED_TYPES.has(req.file.mimetype)) {
-    throw badRequest('Only image/jpeg, image/png, or image/webp are allowed', 'INVALID_FILE_TYPE');
+  // The browser's Content-Type is not evidence. Every purpose is checked
+  // against the file bytes. Photos and CNIC stay images; prescriptions may be PDF.
+  const sniffed = sniffContentType(req.file.buffer);
+  const allowed =
+    purpose === EVIDENCE_PURPOSE ? uploadService.EVIDENCE_TYPES : uploadService.ALLOWED_TYPES;
+  if (!sniffed || !allowed.has(sniffed)) {
+    throw badRequest(
+      purpose === EVIDENCE_PURPOSE
+        ? "A doctor's prescription must be a JPEG, PNG, WEBP, or PDF file"
+        : 'Only JPEG, PNG, or WEBP images are allowed',
+      'INVALID_FILE_TYPE'
+    );
   }
+  const contentType = sniffed;
 
   const row = await uploadService.create({
     employeeId: req.user.id,
@@ -116,9 +117,26 @@ const serve = asyncHandler(async (req, res) => {
     }
   }
 
+  if (row.storage_path) {
+    const url = await uploadService.signedUrl(row.storage_path);
+    if (url) {
+      // The signed URL expires in a minute. Do not let the browser cache the redirect.
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.redirect(302, url);
+      return;
+    }
+  }
+
+  let bytes = row.data;
+  if (!bytes && uploadService.getBytes) {
+    const blob = await uploadService.getBytes(row.id);
+    bytes = blob && blob.data;
+  }
+  if (!bytes) throw notFound('Upload not found');
+
   const type = resolveContentType({
     upstreamType: row.content_type,
-    bytes: row.data,
+    bytes,
   });
   const ext = type === 'application/pdf' ? '.pdf' : '';
   const downloadName =
@@ -126,9 +144,9 @@ const serve = asyncHandler(async (req, res) => {
   res.setHeader('Content-Type', type);
   // inline so a browser tab shows the picture or PDF instead of only offering download.
   res.setHeader('Content-Disposition', contentDisposition(type, downloadName));
-  res.setHeader('Content-Length', String(row.byte_size));
+  res.setHeader('Content-Length', String(row.byte_size || bytes.length));
   res.setHeader('Cache-Control', row.purpose === 'photo' ? 'private, max-age=86400' : 'private, no-store');
-  res.status(200).send(row.data);
+  res.status(200).send(bytes);
 });
 
 module.exports = { create, serve, uploadMiddleware, schemas, publicUrlFor };

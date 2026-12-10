@@ -2,6 +2,7 @@
 
 const express = require('express');
 const helmet = require('helmet');
+const compression = require('compression');
 const cors = require('cors');
 
 const env = require('./config/env');
@@ -25,6 +26,7 @@ if (env.trustProxy) {
 app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
 app.use(helmet());
+app.use(compression());
 const webOrigins = new Set(
   String(env.webOrigins || '')
     .split(',')
